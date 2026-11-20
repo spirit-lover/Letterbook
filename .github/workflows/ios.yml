@@ -1,0 +1,28 @@
+name: Build iPhone IPA
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.9'
+          channel: stable
+          cache: true
+      - run: flutter pub get
+      - run: flutter analyze
+      - run: flutter test --dart-define=DEMO=true
+      - name: Build the Release app and wrap it for local device signing
+        run: bash tool/build-ios.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: letterbook-iphone-unsigned
+          path: build/ios/ipa/Letterbook-unsigned.ipa
+          if-no-files-found: error
