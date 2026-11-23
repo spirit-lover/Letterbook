@@ -14,6 +14,7 @@ class ReplyPage extends StatefulWidget {
 
 class _ReplyState extends State<ReplyPage> {
   final input = TextEditingController();
+  Uint8List? screenshot;
   String persona = 'direct', generatedFor = '';
   List<Doc> options = [];
   Set<String> contextIds = {}, memoryIds = {};
@@ -79,9 +80,18 @@ class _ReplyState extends State<ReplyPage> {
     await persist();
   }
 
+  /// 附件只留在当前人物的回复页，取消更换时保留上一张。
+  Future<void> chooseScreenshot() async {
+    final image = await pickChatScreenshot();
+    if (mounted && image != null) setState(() => screenshot = image);
+  }
+
   /// 使用当前输入和勾选项生成候选。演示明确标明固定样例。
   Future<void> generate(Doc p) async {
-    if (input.text.trim().isEmpty) throw const FormatException('先写下她的消息。');
+    final image = screenshot;
+    if (input.text.trim().isEmpty && image == null) {
+      throw const FormatException('先写下她的消息，或选择一张聊天截图。');
+    }
     final who = widget.who;
     final prompt = input.text,
         ctx = ordered(
@@ -111,14 +121,33 @@ class _ReplyState extends State<ReplyPage> {
           {'label': '留点空间', 'text': '晚点想聊了就叫我，我在。'},
         ];
       } else {
+        final config = await readConfig(ModelFeature.reply);
+        if (str(config['key']).isEmpty) {
+          throw const FormatException('请先在「设置 → 回复助手」配置模型。');
+        }
+        if (image != null) {
+          if (!mounted ||
+              !await confirm(
+                context,
+                '发送截图并拟回复？',
+                '完整截图、输入的文字及勾选的参考内容将发给 ${modelUri(config['base']).host} 的 ${config['model']}。',
+                yes: '生成回复',
+              )) {
+            return;
+          }
+        }
         result = await ModelService(
-          await readConfig(),
-        ).replies(p, prompt, ctx, facts);
+          config,
+        ).replies(p, prompt, ctx, facts, screenshot: image);
       }
       // 即使用户切回原话或另一人物，也把结果存入发起请求的手帐。
       await j.saveDraft(who, {
         'options': result,
-        'generatedFor': '${p['name']} · $prompt',
+        'generatedFor': [
+          p['name'],
+          if (image != null) '聊天截图',
+          if (prompt.isNotEmpty) prompt,
+        ].join(' · '),
       });
     } finally {
       if (mounted) setState(() => busy = false);
@@ -148,9 +177,33 @@ class _ReplyState extends State<ReplyPage> {
       field(
         c,
         input,
-        '粘贴想回复的那句话',
+        screenshot == null ? '粘贴她的消息，或在下方选截图' : '可补充想回复的重点',
         lines: 3,
         onChange: (_) => guard(c, persist),
+      ),
+      if (screenshot != null)
+        Padding(
+          padding: const EdgeInsets.only(top: 10),
+          child: Align(
+            alignment: Alignment.centerLeft,
+            child: Image.memory(
+              screenshot!,
+              height: 108,
+              fit: BoxFit.contain,
+              semanticLabel: '本次回复的聊天截图',
+            ),
+          ),
+        ),
+      Wrap(
+        children: [
+          act(
+            screenshot == null ? '添加聊天截图' : '更换截图',
+            busy ? null : () => guard(c, chooseScreenshot),
+            icon: CupertinoIcons.photo,
+          ),
+          if (screenshot != null)
+            act('移除截图', busy ? null : () => setState(() => screenshot = null)),
+        ],
       ),
       heading(
         c,
@@ -174,7 +227,12 @@ class _ReplyState extends State<ReplyPage> {
       ),
       heading(c, '本次参考', trailing: '选择', onTap: () => guard(c, selectContext)),
       if (contextIds.isEmpty && memoryIds.isEmpty)
-        txt(c, '只参考上面的消息和当前人设。', size: 15, tone: muted),
+        txt(
+          c,
+          screenshot == null ? '只参考上面的消息和当前人设。' : '将参考聊天截图、文字补充和当前人设。',
+          size: 15,
+          tone: muted,
+        ),
       for (final m
           in j
               .rows(widget.who, 'message')
@@ -422,51 +480,141 @@ class _PersonaState extends State<PersonaEdit> {
   }
 }
 
-/// 模型配置保存在 Keychain；导出备份不包含密钥。
+/// 按需加载并搜索筛选后的通用多模态模型，退出页面即释放网络连接。
+class _ModelCatalog extends StatefulWidget {
+  const _ModelCatalog({
+    required this.base,
+    required this.apiKey,
+    required this.selected,
+  });
+  final String base, apiKey, selected;
+
+  /// 页内的查询和筛选只服务于这次选择。
+  @override
+  State<_ModelCatalog> createState() => _ModelCatalogState();
+}
+
+class _ModelCatalogState extends State<_ModelCatalog> {
+  final client = http.Client();
+  late final catalog = ModelService({
+    'base': widget.base,
+    'key': widget.apiKey,
+  }, client: client).availableModels();
+  String query = '';
+
+  /// 返回上一级时关闭尚未结束的目录请求。
+  @override
+  void dispose() {
+    client.close();
+    super.dispose();
+  }
+
+  /// 大目录按需构建，搜索保持厂家的原始模型 ID。
+  @override
+  Widget build(BuildContext c) => CupertinoPageScaffold(
+    navigationBar: const CupertinoNavigationBar(middle: Text('选择模型')),
+    child: SafeArea(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: FutureBuilder<List<String>>(
+          future: catalog,
+          builder: (c, s) {
+            if (s.hasError) {
+              final err = s.error;
+              return Center(
+                child: txt(
+                  c,
+                  err is FormatException ? err.message : '读取模型目录失败，请返回重试。',
+                ),
+              );
+            }
+            if (!s.hasData) {
+              return const Center(child: CupertinoActivityIndicator());
+            }
+            final all = s.data!;
+            if (all.isEmpty) {
+              return Center(child: txt(c, '当前账号的目录中，没有可确认同时支持文字对话和识图的通用模型。'));
+            }
+            final matches = all
+                .where((id) => id.toLowerCase().contains(query))
+                .toList();
+            return Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                CupertinoSearchTextField(
+                  placeholder: '搜索模型 ID',
+                  onChanged: (v) =>
+                      setState(() => query = v.trim().toLowerCase()),
+                ),
+                const SizedBox(height: 12),
+                txt(
+                  c,
+                  '共 ${all.length} 个通用多模态模型，支持文字对话和识图。',
+                  tone: muted,
+                  size: 13,
+                ),
+                Expanded(
+                  child: matches.isEmpty
+                      ? Center(child: txt(c, '没有匹配的模型。'))
+                      : ListView.builder(
+                          itemCount: matches.length,
+                          itemBuilder: (c, i) => line(
+                            c,
+                            matches[i],
+                            '',
+                            end: matches[i] == widget.selected
+                                ? const Icon(CupertinoIcons.check_mark)
+                                : null,
+                            tap: () => Navigator.pop(c, matches[i]),
+                          ),
+                        ),
+                ),
+              ],
+            );
+          },
+        ),
+      ),
+    ),
+  );
+}
+
+/// 设置总览同时展示三项功能的有效模型，模型密钥只出现在对应的编辑表单。
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
 
-  /// 设置控制器只在本页存活。
+  /// 在返回总览后更新刚保存的功能。
   @override
   State<SettingsPage> createState() => _SettingsState();
 }
 
 class _SettingsState extends State<SettingsPage> {
-  final base = TextEditingController(),
-      model = TextEditingController(),
-      keyInput = TextEditingController();
-  String originalBase = '';
-  bool ready = demo;
+  late Future<Map<ModelFeature, Doc>> configs = loadConfigs();
 
-  /// 异步读取本机配置，错误只在页面挂载时显示。
-  @override
-  void initState() {
-    super.initState();
-    if (!demo) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        guard(context, () async {
-          final cfg = await readConfig();
-          if (mounted) {
-            setState(() {
-              originalBase = str(cfg['base']);
-              base.text = originalBase;
-              model.text = str(cfg['model']);
-              keyInput.text = str(cfg['key']);
-              ready = true;
-            });
-          }
-        });
-      });
-    }
+  /// 各功能分别读取设置，兼容只有一个全局模型的老版本。
+  Future<Map<ModelFeature, Doc>> loadConfigs() async => Map.fromEntries(
+    await Future.wait(
+      ModelFeature.values.map((f) async => MapEntry(f, await readConfig(f))),
+    ),
+  );
+
+  /// 在总览显示厂家和模型名，不泄露密钥。
+  String modelLabel(Doc config) {
+    final model = str(config['model']);
+    if (model.isEmpty) return '未配置';
+    return '${ModelProvider.fromBase(str(config['base']))?.label ?? '自定义兼容服务'} · $model';
   }
 
-  /// 擦除编辑器中的明文引用。
-  @override
-  void dispose() {
-    base.dispose();
-    model.dispose();
-    keyInput.dispose();
-    super.dispose();
+  /// 只有明确保存才刷新总览，离开未保存的表单不影响有效设置。
+  Future<void> edit(ModelFeature feature, Doc current) async {
+    final saved = await push<bool>(
+      context,
+      _FeatureModelSettings(feature: feature, initial: current),
+    );
+    if (saved == true && mounted) {
+      setState(() {
+        configs = loadConfigs();
+      });
+    }
   }
 
   /// 备份覆盖前显式确认，数据库校验通过后才替换。
@@ -486,38 +634,39 @@ class _SettingsState extends State<SettingsPage> {
     if (mounted) Navigator.popUntil(context, (r) => r.isFirst);
   }
 
-  /// 保存模型、管理人设和手动备份。
+  /// 模型绑定、人设与数据备份共享原有的设置入口。
   @override
   Widget build(BuildContext c) {
     final j = Shelf.of(c);
     return sheet(c, '设置', [
-      heading(c, '模型接口'),
-      if (demo) txt(c, '当前是虚构数据演示，关闭预览会清空改动。', tone: rust),
-      const SizedBox(height: 8),
-      field(
-        c,
-        base,
-        'HTTPS 接口，例如 https://服务域名/v1',
-        onChange: (v) {
-          if (originalBase.isNotEmpty && v.trim() != originalBase) {
-            keyInput.clear();
-            originalBase = '';
-          }
-        },
-      ),
-      const SizedBox(height: 8),
-      field(c, model, '模型名'),
-      const SizedBox(height: 8),
-      field(c, keyInput, 'API 密钥', secret: true),
-      act(
-        '保存到本机 Keychain',
-        demo || !ready
-            ? null
-            : () => guard(c, () async {
-                await writeConfig(base.text, model.text, keyInput.text);
-                originalBase = base.text.trim();
-                if (c.mounted) await notice(c, '模型配置已保存');
+      heading(c, 'AI 功能模型'),
+      FutureBuilder<Map<ModelFeature, Doc>>(
+        future: configs,
+        builder: (c, s) {
+          if (s.hasError) {
+            return line(
+              c,
+              '读取模型配置失败',
+              '轻点重新读取本机配置',
+              tap: () => setState(() {
+                configs = loadConfigs();
               }),
+            );
+          }
+          if (!s.hasData) return const CupertinoActivityIndicator();
+          final entries = s.data!;
+          return Column(
+            children: [
+              for (final f in ModelFeature.values)
+                line(
+                  c,
+                  f.label,
+                  modelLabel(entries[f]!),
+                  tap: () => edit(f, entries[f]!),
+                ),
+            ],
+          );
+        },
       ),
       heading(c, '回复'),
       line(c, '管理人设', '编辑语气、称呼和说话习惯', tap: () => push(c, const Personas())),
@@ -534,6 +683,116 @@ class _SettingsState extends State<SettingsPage> {
         }),
       ),
       line(c, '恢复备份', '从文件恢复全部手帐', tap: () => guard(c, () => restore(j))),
+    ]);
+  }
+}
+
+/// 编辑单个功能的厂家、模型及密钥，三项功能复用同一个多模态目录。
+class _FeatureModelSettings extends StatefulWidget {
+  const _FeatureModelSettings({required this.feature, required this.initial});
+  final ModelFeature feature;
+  final Doc initial;
+
+  /// 新表单以当前功能的有效配置为初始草稿。
+  @override
+  State<_FeatureModelSettings> createState() => _FeatureModelSettingsState();
+}
+
+class _FeatureModelSettingsState extends State<_FeatureModelSettings> {
+  late final base = TextEditingController(text: str(widget.initial['base']));
+  late final keyInput = TextEditingController(text: str(widget.initial['key']));
+  late String model = str(widget.initial['model']);
+  late ModelProvider? provider = ModelProvider.fromBase(base.text);
+
+  /// 更换厂家时重置模型与未保存的密钥，取消选择或重选原厂家保留草稿。
+  Future<void> pickProvider() async {
+    final name = await choose(context, '选择模型厂家', {
+      for (final item in ModelProvider.values) item.name: item.label,
+    });
+    if (!mounted || name == null || name == provider?.name) return;
+    final next = ModelProvider.values.byName(name);
+    setState(() {
+      provider = next;
+      base.text = next.base;
+      model = '';
+      keyInput.clear();
+    });
+  }
+
+  /// 目录页独立持有这次请求，返回或查询失败时保留原表单。
+  Future<void> pickModel() async {
+    modelUri(base.text);
+    final value = await push<String>(
+      context,
+      _ModelCatalog(base: base.text, apiKey: keyInput.text, selected: model),
+    );
+    if (mounted && value != null) setState(() => model = value);
+  }
+
+  /// 擦除编辑器中的明文引用。
+  @override
+  void dispose() {
+    base.dispose();
+    keyInput.dispose();
+    super.dispose();
+  }
+
+  /// 选择其他功能或退出此页均不会把本页密钥复用到不同厂家。
+  @override
+  Widget build(BuildContext c) {
+    final selected = provider;
+    return sheet(c, '${widget.feature.label}模型', [
+      if (kIsWeb)
+        txt(c, '获取模型会向所选厂家验证 Key。配置仅保存在当前标签页，回复仍为演示。', size: 14, tone: muted),
+      line(c, '模型厂家', selected?.label ?? '请选择厂家', tap: pickProvider),
+      if (selected == ModelProvider.custom) ...[
+        heading(c, '兼容接口地址'),
+        field(
+          c,
+          base,
+          'HTTPS 基础地址',
+          onChange: (_) {
+            // 地址改变后不得沿用旧域名的凭据和可见模型。
+            setState(() {
+              keyInput.clear();
+              model = '';
+            });
+          },
+        ),
+      ],
+      if (selected != null && base.text.trim().isNotEmpty) ...[
+        heading(c, 'API Key'),
+        field(
+          c,
+          keyInput,
+          '输入此厂家的 API Key',
+          secret: true,
+          onChange: (_) => setState(() => model = ''),
+        ),
+        if (keyInput.text.trim().isNotEmpty)
+          line(
+            c,
+            '获取并选择模型',
+            model.isEmpty ? '查询此 Key 可见的模型' : model,
+            tap: () => guard(c, pickModel),
+          ),
+        act(
+          '保存模型配置',
+          model.isEmpty || keyInput.text.trim().isEmpty
+              ? null
+              : () => guard(c, () async {
+                  await writeConfig(
+                    widget.feature,
+                    base.text,
+                    model,
+                    keyInput.text,
+                  );
+                  if (c.mounted && ModalRoute.of(c)?.isCurrent == true) {
+                    Navigator.pop(c, true);
+                  }
+                }),
+        ),
+      ],
     ]);
   }
 }

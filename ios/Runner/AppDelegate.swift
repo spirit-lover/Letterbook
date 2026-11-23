@@ -1,7 +1,6 @@
 import Flutter
 import UIKit
 import PhotosUI
-import Vision
 import Security
 import UniformTypeIdentifiers
 import ImageIO
@@ -33,12 +32,12 @@ import ImageIO
         result(failure("链接无效。")); return
       }
       UIApplication.shared.open(url) { ok in if ok { result(true) } else { result(self.failure("无法打开这个链接。")) } }
-    case "scan", "pickJSON", "saveJSON":
+    case "pickChatScreenshot", "pickJSON", "saveJSON":
       guard pending == nil, let root = window?.rootViewController else {
         result(failure("请先完成当前文件操作。")); return
       }
       pending = result
-      if call.method == "scan" {
+      if call.method == "pickChatScreenshot" {
         var config = PHPickerConfiguration()
         config.filter = .images
         config.selectionLimit = 1
@@ -67,10 +66,18 @@ import ImageIO
     }
   }
 
-  /// Updates one protected item atomically so a failed save does not erase a prior credential.
+  /// 每项功能使用独立钥匙串账户；旧版未带功能名的调用仍使用原有条目。
   private func keychain(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
+    let fields = call.arguments as? [String: String]
+    var account = "endpoint"
+    if let fields = fields {
+      guard let feature = fields["feature"], !feature.isEmpty else {
+        result(failure("缺少功能标识。")); return
+      }
+      account = "endpoint." + feature
+    }
     let base: [String: Any] = [kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service, kSecAttrAccount as String: "endpoint"]
+      kSecAttrService as String: service, kSecAttrAccount as String: account]
     if call.method == "readConfig" {
       var query = base
       query[kSecReturnData as String] = true
@@ -81,7 +88,7 @@ import ImageIO
       guard status == errSecSuccess, let data = item as? Data else { result(failure("无法读取设备钥匙串。")); return }
       result(String(data: data, encoding: .utf8))
     } else {
-      guard let text = call.arguments as? String else { result(failure("模型配置无效。")); return }
+      guard let text = fields?["value"] ?? (call.arguments as? String) else { result(failure("模型配置无效。")); return }
       let data = Data(text.utf8)
       let update = [kSecValueData as String: data] as CFDictionary
       var status = SecItemUpdate(base as CFDictionary, update)
@@ -112,30 +119,23 @@ import ImageIO
     }
   }
 
-  /// Vision reads the selected screenshot locally; horizontal position is only an editable speaker suggestion.
+  /// 返回选中截图的正向 JPEG，保留气泡和内嵌图片的视觉边界，不携带原始照片元数据。
   func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
     picker.dismiss(animated: true)
     guard let provider = results.first?.itemProvider else { finish(nil); return }
     provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
       guard let data = data else { DispatchQueue.main.async { self.finish(self.failure("无法读取截图。")) }; return }
       DispatchQueue.global(qos: .userInitiated).async {
-        do {
-          let source = CGImageSourceCreateWithData(data as CFData, nil)
-          let props = source.flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [String: Any] }
-          let orientation = CGImagePropertyOrientation(rawValue: (props?[kCGImagePropertyOrientation as String] as? NSNumber)?.uint32Value ?? 1) ?? .up
-          let request = VNRecognizeTextRequest()
-          request.recognitionLevel = .accurate
-          request.recognitionLanguages = ["zh-Hans", "en-US"]
-          request.usesLanguageCorrection = true
-          try VNImageRequestHandler(data: data, orientation: orientation, options: [:]).perform([request])
-          let rows: [[String: Any]] = (request.results ?? []).sorted {
-            $0.boundingBox.midY > $1.boundingBox.midY
-          }.compactMap { item in
-            guard let text = item.topCandidates(1).first?.string else { return nil }
-            return ["text": text, "right": item.boundingBox.midX > 0.5]
-          }
-          DispatchQueue.main.async { self.finish(rows) }
-        } catch { DispatchQueue.main.async { self.finish(self.failure("本机未能识别这张截图。")) } }
+        // 直接降采样可限制长截图的解码内存；常规手机截图保留足够的文字分辨率。
+        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+          kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3200]
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
+              let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.92) else {
+          DispatchQueue.main.async { self.finish(self.failure("无法读取截图，请重新选择图片。")) }
+          return
+        }
+        DispatchQueue.main.async { self.finish(FlutterStandardTypedData(bytes: jpeg)) }
       }
     }
   }

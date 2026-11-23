@@ -29,24 +29,68 @@ class _CaptureState extends State<CapturePage> {
     super.dispose();
   }
 
-  /// Vision 在设备端识别并返回左右位置建议，用户可逐行修改。
+  /// 让旧输入框先脱离界面，再释放控制器，兼容正在编辑的行被移除。
+  void removeRows(int start, int end) {
+    final removed = lines.sublist(start, end);
+    lines.removeRange(start, end);
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      for (final row in removed) {
+        row.input.dispose();
+      }
+    });
+  }
+
+  /// 一次清空本页的所有原话，保留已保存的记录和一个可继续输入的空行。
+  Future<void> clearAll() async {
+    if (lines.length == 1 && lines.first.input.text.isEmpty) return;
+    if (!await confirm(context, '移除全部原话？', '这会清空本页尚未保存的原话。', yes: '全部移除') ||
+        !mounted) {
+      return;
+    }
+    setState(() {
+      removeRows(0, lines.length);
+      lines.add((input: TextEditingController(), speaker: her));
+    });
+  }
+
+  /// 确认图片的接收方后识别外层聊天气泡，只将成功解析的对话追加到草稿。
   Future<void> scan() async {
     setState(() => reading = true);
     try {
       if (demo) {
-        throw const FormatException('截图识别使用 iPhone 的本机 Vision；演示页可直接输入原话。');
+        throw const FormatException('请在 iPhone 上使用 AI 截图识别；演示页可直接输入原话。');
       }
-      final result = await native.invokeListMethod<dynamic>('scan');
-      if (!mounted || result == null) return;
-      if (result.isEmpty) throw const FormatException('这张图没有识别到文字。');
+      final config = await readConfig(ModelFeature.screenshot);
+      if (!mounted) return;
+      if (str(config['key']).trim().isEmpty ||
+          str(config['model']).trim().isEmpty) {
+        throw const FormatException('请先在「设置 → 截图识别」选择支持图片输入的模型并保存 API Key。');
+      }
+      final host = modelUri(str(config['base'])).host;
+      final jpeg = await pickChatScreenshot();
+      if (!mounted || jpeg == null) return;
+      if (!await confirm(
+            context,
+            '用 AI 识别这张截图？',
+            '所选完整截图将发给 $host 的 ${config['model']}。识别出的聊天原话可校对后保存。',
+            yes: '识别对话',
+          ) ||
+          !mounted) {
+        return;
+      }
+      final result = await ModelService(config).chatBubbles(jpeg, platform);
+      if (!mounted) return;
+      if (result.isEmpty) {
+        throw const FormatException('没有识别到清晰的双人文字气泡，请选择另一张聊天截图。');
+      }
       setState(() {
         if (lines.length == 1 && lines.first.input.text.isEmpty) {
-          lines.removeAt(0).input.dispose();
+          removeRows(0, 1);
         }
         for (final v in result) {
           lines.add((
-            input: TextEditingController(text: v['text']),
-            speaker: v['right'] == true ? me : her,
+            input: TextEditingController(text: v.text),
+            speaker: v.speaker,
           ));
         }
       });
@@ -89,10 +133,15 @@ class _CaptureState extends State<CapturePage> {
             p: Padding(padding: const EdgeInsets.all(7), child: Text(p)),
         },
         onValueChanged: (v) {
-          if (v != null) setState(() => platform = v);
+          if (!reading && v != null) setState(() => platform = v);
         },
       ),
-      heading(c, '原话'),
+      Row(
+        children: [
+          Expanded(child: heading(c, '原话')),
+          act('全部移除', reading ? null : clearAll),
+        ],
+      ),
       for (var i = 0; i < lines.length; i++) ...[
         Row(
           children: [
@@ -108,12 +157,7 @@ class _CaptureState extends State<CapturePage> {
               ),
             ),
             if (lines.length > 1)
-              act(
-                '移除此行',
-                () => setState(() {
-                  lines.removeAt(i).input.dispose();
-                }),
-              ),
+              act('移除此行', () => setState(() => removeRows(i, i + 1))),
           ],
         ),
         field(c, lines[i].input, '粘贴原话或分享链接', lines: 2),
@@ -142,7 +186,7 @@ class _CaptureState extends State<CapturePage> {
       const SizedBox(height: 20),
       primary(
         '保存到${j.get('', 'person', widget.who)?['name']}的手帐',
-        () => guard(c, () => save(j)),
+        reading ? null : () => guard(c, () => save(j)),
       ),
     ]);
   }
@@ -422,13 +466,16 @@ class _OrganizeState extends State<OrganizePage> {
   Future<void> run(Journal j, List<Doc> messages) async {
     if (demo) throw const FormatException('浏览器演示只展示虚构档案。真机配置模型后可整理所选原话。');
     final who = widget.who;
-    final config = await readConfig(), service = ModelService(config);
-    if (str(config['key']).isEmpty) throw const FormatException('请先到设置填写模型接口。');
+    final config = await readConfig(ModelFeature.memory),
+        service = ModelService(config);
+    if (str(config['key']).isEmpty) {
+      throw const FormatException('请先在「设置 → 记忆整理」配置模型。');
+    }
     if (!mounted ||
         !await confirm(
           context,
           '发送所选 ${messages.length} 条原话？',
-          '发送到 ${modelUri(config['base']).host}。内容包括勾选的原文、说话人、日期与分享标题。',
+          '发送到 ${modelUri(config['base']).host} 的 ${config['model']}。内容包括勾选的原文、说话人、日期与分享标题。',
           yes: '开始整理',
         )) {
       return;
