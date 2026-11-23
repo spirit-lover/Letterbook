@@ -266,7 +266,7 @@ class _NotebookState extends State<Notebook> {
             const SizedBox(height: 36),
             txt(c, '这一页等着第一条记忆。', size: 20),
             const SizedBox(height: 10),
-            txt(c, '可以记下原话，也可以从已保存的对话中整理。', tone: muted),
+            txt(c, '可以从聊天截图记下原话，也可以整理已保存的对话。', tone: muted),
             const SizedBox(height: 15),
             primary(
               allMsgs.isEmpty ? '记一条原话' : '从原话整理',

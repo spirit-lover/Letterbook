@@ -15,26 +15,34 @@ extension type _TabStorage(JSObject _) implements JSObject {
 const _storageKey = 'letterbook.model.config';
 
 /// 预览中的附件使用浏览器选图器，在本机解码、缩小并去除原图元数据。
-Future<Uint8List?> pickScreenshot() async {
+Future<List<Uint8List>> pickScreenshots() async {
   final input = web.HTMLInputElement()
     ..type = 'file'
+    ..multiple = true
     ..accept = 'image/jpeg,image/png,image/webp';
-  final selection = Completer<web.File?>();
+  final selection = Completer<List<web.File>>();
   input.addEventListener(
     'change',
     ((web.Event _) {
-      selection.complete(input.files?.item(0));
+      final files = input.files;
+      selection.complete([
+        if (files != null)
+          for (var i = 0; i < files.length; i++) files.item(i)!,
+      ]);
     }).toJS,
   );
   input.addEventListener(
     'cancel',
     ((web.Event _) {
-      selection.complete(null);
+      selection.complete([]);
     }).toJS,
   );
   input.click();
-  final file = await selection.future;
-  if (file == null) return null;
+  return [for (final file in await selection.future) await _asJpeg(file)];
+}
+
+/// 在本机解码一张图片并释放位图，避免多选时并行持有所有大图。
+Future<Uint8List> _asJpeg(web.File file) async {
   final bitmap = await web.window.createImageBitmap(file).toDart;
   try {
     final scale = math.min(1.0, 3200 / math.max(bitmap.width, bitmap.height));

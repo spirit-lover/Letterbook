@@ -2,9 +2,9 @@ import 'package:flutter/services.dart';
 
 const native = MethodChannel('com.personalnotes.letterbook/device');
 
-/// 使用同一 iOS 系统选图器取得正向 JPEG；取消时返回空值。
-Future<Uint8List?> pickScreenshot() =>
-    native.invokeMethod<Uint8List>('pickChatScreenshot');
+/// 系统选图器返回按选择顺序排列的 JPEG，取消时不修改已有附件。
+Future<List<Uint8List>> pickScreenshots() async =>
+    await native.invokeListMethod<Uint8List>('pickChatScreenshots') ?? [];
 
 /// 无功能名时读取旧版的钥匙串条目，供升级兼容使用。
 Future<String?> readModelSettings([String? feature]) =>

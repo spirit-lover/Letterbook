@@ -1,129 +1,177 @@
 part of 'app.dart';
 
-/// 手动录入和设备截图共用可校对的原话编辑列表。
+/// 截图是新草稿的入口；识别结果可以逐条校对后再入册。
 class CapturePage extends StatefulWidget {
   const CapturePage(this.who, {super.key});
   final String who;
 
-  /// 初始只创建一条空白原话。
+  /// 当前页暂存待识别截图和已校对的气泡。
   @override
   State<CapturePage> createState() => _CaptureState();
 }
 
+enum _CaptureTask { picking, recognizing, saving }
+
 class _CaptureState extends State<CapturePage> {
   String platform = '微信';
   String? topic;
-  bool reading = false;
-  final lines = <({TextEditingController input, String speaker})>[
-    (input: TextEditingController(), speaker: her),
-  ];
-  final title = TextEditingController();
+  _CaptureTask? task;
+  String scanLabel = '';
+  final images = <Uint8List>[];
+  final lines = <({String speaker, String text})>[];
 
-  /// 清理动态截图文本控制器。
-  @override
-  void dispose() {
-    for (final l in lines) {
-      l.input.dispose();
-    }
-    title.dispose();
-    super.dispose();
-  }
-
-  /// 让旧输入框先脱离界面，再释放控制器，兼容正在编辑的行被移除。
-  void removeRows(int start, int end) {
-    final removed = lines.sublist(start, end);
-    lines.removeRange(start, end);
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      for (final row in removed) {
-        row.input.dispose();
-      }
-    });
-  }
-
-  /// 一次清空本页的所有原话，保留已保存的记录和一个可继续输入的空行。
-  Future<void> clearAll() async {
-    if (lines.length == 1 && lines.first.input.text.isEmpty) return;
-    if (!await confirm(context, '移除全部原话？', '这会清空本页尚未保存的原话。', yes: '全部移除') ||
-        !mounted) {
-      return;
-    }
-    setState(() {
-      removeRows(0, lines.length);
-      lines.add((input: TextEditingController(), speaker: her));
-    });
-  }
-
-  /// 确认图片的接收方后识别外层聊天气泡，只将成功解析的对话追加到草稿。
-  Future<void> scan() async {
-    setState(() => reading = true);
+  /// 可以一次多选或分多次追加；取消系统选图不会改变草稿。
+  Future<void> addImages() async {
+    if (task != null) return;
+    setState(() => task = _CaptureTask.picking);
     try {
-      if (demo) {
-        throw const FormatException('请在 iPhone 上使用 AI 截图识别；演示页可直接输入原话。');
-      }
+      final added = await pickChatScreenshots();
+      if (mounted && added.isNotEmpty) setState(() => images.addAll(added));
+    } finally {
+      if (mounted) setState(() => task = null);
+    }
+  }
+
+  /// 确认后逐图识别。已成功的图片出队，失败时重试只处理剩余图片。
+  Future<void> scan() async {
+    if (task != null || images.isEmpty) return;
+    final total = images.length;
+    setState(() {
+      task = _CaptureTask.recognizing;
+      scanLabel = '正在读取模型配置…';
+    });
+    try {
       final config = await readConfig(ModelFeature.screenshot);
       if (!mounted) return;
       if (str(config['key']).trim().isEmpty ||
           str(config['model']).trim().isEmpty) {
-        throw const FormatException('请先在「设置 → 截图识别」选择支持图片输入的模型并保存 API Key。');
+        throw const FormatException('请先在「设置 → 截图识别」配置支持图片输入的模型和 API Key。');
       }
       final host = modelUri(str(config['base'])).host;
-      final jpeg = await pickChatScreenshot();
-      if (!mounted || jpeg == null) return;
+      setState(() => task = null);
       if (!await confirm(
             context,
-            '用 AI 识别这张截图？',
-            '所选完整截图将发给 $host 的 ${config['model']}。识别出的聊天原话可校对后保存。',
+            '识别 $total 张截图？',
+            '将按顺序发给 $host 的 ${config['model']}，每张调用一次。识别后可以逐条校对。',
             yes: '识别对话',
           ) ||
           !mounted) {
         return;
       }
-      final result = await ModelService(config).chatBubbles(jpeg, platform);
-      if (!mounted) return;
-      if (result.isEmpty) {
-        throw const FormatException('没有识别到清晰的双人文字气泡，请选择另一张聊天截图。');
+      final service = ModelService(config);
+      var empty = 0;
+      for (var i = 1; i <= total; i++) {
+        setState(() {
+          task = _CaptureTask.recognizing;
+          scanLabel = '正在识别第 $i / $total 张…';
+        });
+        final List<({String speaker, String text})> result;
+        try {
+          result = await service.chatBubbles(images.first, platform);
+        } on FormatException catch (e) {
+          throw FormatException(
+            '第 $i / $total 张识别失败：${e.message} 已成功的原话已保留，可重试剩余截图。',
+          );
+        }
+        if (!mounted) return;
+        if (result.isEmpty) empty++;
+        setState(() {
+          images.removeAt(0);
+          lines.addAll(result);
+        });
       }
-      setState(() {
-        if (lines.length == 1 && lines.first.input.text.isEmpty) {
-          removeRows(0, 1);
-        }
-        for (final v in result) {
-          lines.add((
-            input: TextEditingController(text: v.text),
-            speaker: v.speaker,
-          ));
-        }
-      });
+      if (empty > 0 && mounted) {
+        setState(() => task = null);
+        await notice(context, '识别已结束', '$empty 张截图没有清晰的对话气泡。');
+      }
     } finally {
-      if (mounted) setState(() => reading = false);
+      if (mounted) setState(() => task = null);
     }
   }
 
-  /// 原文与手动指定的分类同时保留；分享链接只通过显式粘贴获取。
-  Future<void> save(Journal j) async {
-    final messages = <Doc>[];
-    for (final l in lines) {
-      if (l.input.text.trim().isEmpty) continue;
-      final url = firstUrl(l.input.text);
-      messages.add(
-        manualMessage(
-          platform,
-          l.speaker,
-          l.input.text,
-          title: url.isEmpty ? '' : title.text.trim(),
-          url: url,
-        ),
+  /// 只允许在已有识别结果上修订或补录，取消编辑保留原行和顺序。
+  Future<void> editLine(int i) async {
+    final row = lines[i];
+    final action = await choose(context, '校对这条原话', {
+      'edit': '修改文字',
+      'speaker': '改为${row.speaker == her ? me : her}说的',
+      'insert': '在下方补一条',
+      'delete': '移除此条',
+    });
+    if (!mounted || action == null) return;
+    if (action == 'delete') {
+      setState(() => lines.removeAt(i));
+      return;
+    }
+    if (action == 'speaker') {
+      setState(
+        () =>
+            lines[i] = (speaker: row.speaker == her ? me : her, text: row.text),
       );
+      return;
     }
-    if (messages.isEmpty) throw const FormatException('请写下至少一句原话。');
-    await j.importMessages(widget.who, messages, manualTopic: topic);
-    if (mounted) Navigator.pop(context);
+    final insert = action == 'insert';
+    final value = await push<String>(
+      context,
+      TextEditor(insert ? '补录漏识别的原话' : '修改原话', insert ? '' : row.text),
+    );
+    if (!mounted || value == null || value.trim().isEmpty) return;
+    final updated = (speaker: row.speaker, text: value);
+    setState(() {
+      if (insert) {
+        lines.insert(i + 1, updated);
+      } else {
+        lines[i] = updated;
+      }
+    });
   }
 
-  /// 录入正文、来源、归属和可选分类。
+  /// 批量移除只影响当前识别结果；清空后须再次识别才能补录。
+  Future<void> clearAll() async {
+    if (await confirm(
+          context,
+          '移除全部原话？',
+          '清空本页尚未保存的 ${lines.length} 条原话。',
+          yes: '全部移除',
+        ) &&
+        mounted) {
+      setState(() {
+        lines.clear();
+      });
+    }
+  }
+
+  /// 已校对消息一次入库，保存失败后仍可继续处理当前草稿。
+  Future<void> save(Journal j) async {
+    if (task != null || lines.isEmpty) return;
+    if (images.isNotEmpty &&
+        (!await confirm(
+              context,
+              '仅保存已识别的原话？',
+              '还有 ${images.length} 张截图待识别。离开后不会保留这些截图。',
+              yes: '保存原话',
+            ) ||
+            !mounted)) {
+      return;
+    }
+    setState(() => task = _CaptureTask.saving);
+    try {
+      final messages = <Doc>[];
+      for (final row in lines) {
+        final url = firstUrl(row.text);
+        messages.add(manualMessage(platform, row.speaker, row.text, url: url));
+      }
+      await j.importMessages(widget.who, messages, manualTopic: topic);
+      if (mounted) Navigator.pop(context);
+    } finally {
+      if (mounted) setState(() => task = null);
+    }
+  }
+
+  /// 空白草稿只显示平台和图片入口；编辑、补录、分类和保存依赖识别结果。
   @override
   Widget build(BuildContext c) {
-    final j = Shelf.of(c);
+    final j = Shelf.of(c), idle = task == null;
     return sheet(c, '记一条', [
       heading(c, '来自哪里'),
       CupertinoSlidingSegmentedControl<String>(
@@ -132,62 +180,75 @@ class _CaptureState extends State<CapturePage> {
           for (final p in platforms)
             p: Padding(padding: const EdgeInsets.all(7), child: Text(p)),
         },
-        onValueChanged: (v) {
-          if (!reading && v != null) setState(() => platform = v);
+        onValueChanged: (p) {
+          if (idle && p != null) setState(() => platform = p);
         },
       ),
-      Row(
-        children: [
-          Expanded(child: heading(c, '原话')),
-          act('全部移除', reading ? null : clearAll),
-        ],
+      heading(c, '聊天截图'),
+      if (images.isNotEmpty)
+        screenshotStrip(
+          c,
+          images,
+          idle ? (i) => setState(() => images.removeAt(i)) : null,
+        ),
+      act(
+        task == _CaptureTask.picking
+            ? '正在读取截图…'
+            : images.isEmpty
+            ? '选择聊天截图'
+            : '继续添加截图',
+        idle ? () => guard(c, addImages) : null,
+        icon: CupertinoIcons.photo,
+        loading: task == _CaptureTask.picking,
       ),
-      for (var i = 0; i < lines.length; i++) ...[
+      if (images.isNotEmpty || task == _CaptureTask.recognizing)
+        primary(
+          task == _CaptureTask.recognizing
+              ? scanLabel
+              : '识别 ${images.length} 张截图',
+          idle ? () => guard(c, scan) : null,
+          loading: task == _CaptureTask.recognizing,
+        ),
+      if (lines.isNotEmpty) ...[
         Row(
           children: [
-            Expanded(
-              child: act(
-                '${lines[i].speaker}说的 ⇄',
-                () => setState(
-                  () => lines[i] = (
-                    input: lines[i].input,
-                    speaker: lines[i].speaker == her ? me : her,
-                  ),
-                ),
-              ),
-            ),
-            if (lines.length > 1)
-              act('移除此行', () => setState(() => removeRows(i, i + 1))),
+            Expanded(child: heading(c, '原话 · ${lines.length}')),
+            act('全部移除', idle ? clearAll : null),
           ],
         ),
-        field(c, lines[i].input, '粘贴原话或分享链接', lines: 2),
+        txt(c, '点一条原话可修改、删除或在下方补录。', size: 14, tone: muted),
+        for (var i = 0; i < lines.length; i++)
+          line(
+            c,
+            lines[i].text,
+            '${lines[i].speaker}说的',
+            tap: idle ? () => editLine(i) : null,
+          ),
+        line(
+          c,
+          topic ?? '只保存原话',
+          '可指定分类直接入册',
+          tap: idle
+              ? () async {
+                  final v = await choose(c, '保存位置', {
+                    'none': '只保存原话',
+                    for (final t in topics.take(5)) t: t,
+                  });
+                  if (mounted && v != null) {
+                    setState(() => topic = v == 'none' ? null : v);
+                  }
+                }
+              : null,
+        ),
+        const SizedBox(height: 20),
+        primary(
+          task == _CaptureTask.saving
+              ? '正在保存…'
+              : '保存到${j.get('', 'person', widget.who)?['name']}的手帐',
+          idle ? () => guard(c, () => save(j)) : null,
+          loading: task == _CaptureTask.saving,
+        ),
       ],
-      act(
-        reading ? '正在识别…' : '从截图识别',
-        reading ? null : () => guard(c, scan),
-        icon: CupertinoIcons.photo,
-      ),
-      heading(c, '分享标题（可选）'),
-      field(c, title, '例如：溪边的周末露营地'),
-      line(
-        c,
-        topic ?? '只保存原话',
-        '也可以指定分类，直接写进手帐。',
-        tap: () async {
-          final v = await choose(c, '保存位置', {
-            'none': '只保存原话',
-            for (final t in topics.take(5)) t: t,
-          });
-          if (v != null && mounted) {
-            setState(() => topic = v == 'none' ? null : v);
-          }
-        },
-      ),
-      const SizedBox(height: 20),
-      primary(
-        '保存到${j.get('', 'person', widget.who)?['name']}的手帐',
-        reading ? null : () => guard(c, () => save(j)),
-      ),
     ]);
   }
 }
@@ -206,7 +267,7 @@ class _ImportState extends State<ImportPage> {
   List<Conversation> chats = [];
   Conversation? chat;
   String? self;
-  bool loading = false;
+  bool loading = false, committing = false;
   Map<String, String> links = {};
 
   /// 采用已确认过的账号映射，避免把只有对方发言的历史认成自己。
@@ -277,17 +338,25 @@ class _ImportState extends State<ImportPage> {
         target = str(mapped?['person']).isEmpty
             ? widget.who
             : str(mapped?['person']);
-    final rows = v.resolve(self!);
-    for (final m in rows) {
-      if (links.containsKey(m['id'])) m['reply'] = links[m['id']];
+    if (loading || committing) return;
+    setState(() => committing = true);
+    final List<Doc> rows;
+    final int added;
+    try {
+      rows = v.resolve(self!);
+      for (final m in rows) {
+        if (links.containsKey(m['id'])) m['reply'] = links[m['id']];
+      }
+      added = await j.importMessages(
+        target,
+        rows,
+        manualLinks: links,
+        mapping: {'id': v.key, 'self': self, 'person': target},
+      );
+      if (target != j.current) await j.select(target);
+    } finally {
+      if (mounted) setState(() => committing = false);
     }
-    final added = await j.importMessages(
-      target,
-      rows,
-      manualLinks: links,
-      mapping: {'id': v.key, 'self': self, 'person': target},
-    );
-    if (target != j.current) await j.select(target);
     if (!mounted) return;
     final go = await confirm(
       context,
@@ -334,7 +403,8 @@ class _ImportState extends State<ImportPage> {
             : demo
             ? '载入虚构示例文件'
             : '从「文件」选择 JSON',
-        loading ? null : () => guard(c, () => read(j)),
+        loading || committing ? null : () => guard(c, () => read(j)),
+        loading: loading,
       ),
       if (v != null) ...[
         heading(c, '确认会话'),
@@ -386,8 +456,11 @@ class _ImportState extends State<ImportPage> {
           act('关联分享与留言（${links.length}）', () => link(v)),
         const SizedBox(height: 18),
         primary(
-          '确认导入',
-          self == null ? null : () => guard(c, () => commit(j, v)),
+          committing ? '正在导入…' : '确认导入',
+          self == null || loading || committing
+              ? null
+              : () => guard(c, () => commit(j, v)),
+          loading: committing,
         ),
       ],
     ]);
@@ -465,24 +538,30 @@ class _OrganizeState extends State<OrganizePage> {
   /// 每批成功后即落库，网络失败时保留已处理结果和剩余选择。
   Future<void> run(Journal j, List<Doc> messages) async {
     if (demo) throw const FormatException('浏览器演示只展示虚构档案。真机配置模型后可整理所选原话。');
+    if (busy) return;
     final who = widget.who;
-    final config = await readConfig(ModelFeature.memory),
-        service = ModelService(config);
-    if (str(config['key']).isEmpty) {
-      throw const FormatException('请先在「设置 → 记忆整理」配置模型。');
-    }
-    if (!mounted ||
-        !await confirm(
-          context,
-          '发送所选 ${messages.length} 条原话？',
-          '发送到 ${modelUri(config['base']).host} 的 ${config['model']}。内容包括勾选的原文、说话人、日期与分享标题。',
-          yes: '开始整理',
-        )) {
-      return;
-    }
-    if (!mounted) return;
-    setState(() => busy = true);
+    setState(() {
+      busy = true;
+      progress = '正在读取模型配置…';
+    });
     try {
+      final config = await readConfig(ModelFeature.memory),
+          service = ModelService(config);
+      if (str(config['key']).isEmpty) {
+        throw const FormatException('请先在「设置 → 记忆整理」配置模型。');
+      }
+      if (!mounted) return;
+      setState(() => busy = false);
+      if (!await confirm(
+        context,
+        '发送所选 ${messages.length} 条原话？',
+        '发送到 ${modelUri(config['base']).host} 的 ${config['model']}。内容包括勾选的原文、说话人、日期与分享标题。',
+        yes: '开始整理',
+      )) {
+        return;
+      }
+      if (!mounted) return;
+      setState(() => busy = true);
       for (var i = 0; i < messages.length; i += 20) {
         final batch = messages.skip(i).take(20).toList();
         if (mounted) {
@@ -498,6 +577,7 @@ class _OrganizeState extends State<OrganizePage> {
         }
       }
       if (mounted) {
+        setState(() => busy = false);
         await notice(context, '整理完成', '有明确依据的事实已收录。有歧义的内容可在手帐首页确认。');
         if (mounted) Navigator.pop(context);
       }
@@ -568,6 +648,7 @@ class _OrganizeState extends State<OrganizePage> {
               ),
               primary(
                 busy ? progress : '整理所选 ${ids.length} 条',
+                loading: busy,
                 busy || ids.isEmpty
                     ? null
                     : () => guard(

@@ -32,15 +32,16 @@ import ImageIO
         result(failure("链接无效。")); return
       }
       UIApplication.shared.open(url) { ok in if ok { result(true) } else { result(self.failure("无法打开这个链接。")) } }
-    case "pickChatScreenshot", "pickJSON", "saveJSON":
+    case "pickChatScreenshots", "pickJSON", "saveJSON":
       guard pending == nil, let root = window?.rootViewController else {
         result(failure("请先完成当前文件操作。")); return
       }
       pending = result
-      if call.method == "pickChatScreenshot" {
+      if call.method == "pickChatScreenshots" {
         var config = PHPickerConfiguration()
         config.filter = .images
-        config.selectionLimit = 1
+        config.selectionLimit = 0
+        if #available(iOS 15, *) { config.selection = .ordered }
         let picker = PHPickerViewController(configuration: config)
         picker.delegate = self
         root.present(picker, animated: true)
@@ -119,25 +120,29 @@ import ImageIO
     }
   }
 
-  /// 返回选中截图的正向 JPEG，保留气泡和内嵌图片的视觉边界，不携带原始照片元数据。
+  /// 按系统选图顺序逐张解码，只同时处理一张原图；取消时返回空列表。
   func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
     picker.dismiss(animated: true)
-    guard let provider = results.first?.itemProvider else { finish(nil); return }
-    provider.loadDataRepresentation(forTypeIdentifier: UTType.image.identifier) { data, _ in
-      guard let data = data else { DispatchQueue.main.async { self.finish(self.failure("无法读取截图。")) }; return }
-      DispatchQueue.global(qos: .userInitiated).async {
-        // 直接降采样可限制长截图的解码内存；常规手机截图保留足够的文字分辨率。
-        let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
-          kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3200]
-        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
-              let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary),
-              let jpeg = UIImage(cgImage: image).jpegData(compressionQuality: 0.92) else {
-          DispatchQueue.main.async { self.finish(self.failure("无法读取截图，请重新选择图片。")) }
-          return
+    var images = [FlutterStandardTypedData]()
+    /// 文件提供者的临时 URL 仅在回调内有效，转码后再在主线程推进下一张。
+    func loadNext(_ index: Int) {
+      guard index < results.count else { finish(images); return }
+      results[index].itemProvider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
+        let jpeg: Data? = autoreleasepool {
+          let options: [CFString: Any] = [kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true, kCGImageSourceThumbnailMaxPixelSize: 3200]
+          guard let url = url, let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+                let image = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else { return nil }
+          return UIImage(cgImage: image).jpegData(compressionQuality: 0.92)
         }
-        DispatchQueue.main.async { self.finish(FlutterStandardTypedData(bytes: jpeg)) }
+        DispatchQueue.main.async {
+          guard let jpeg = jpeg else { self.finish(self.failure("无法读取第 \(index + 1) 张截图，请重新选择。")); return }
+          images.append(FlutterStandardTypedData(bytes: jpeg))
+          loadNext(index + 1)
+        }
       }
     }
+    loadNext(0)
   }
 
   /// Sends a readable error to Flutter without leaking file contents or credentials.

@@ -63,29 +63,86 @@ Widget txt(
 );
 
 /// 行内轻操作保留至少 44pt 触控面积。
-Widget act(String label, VoidCallback? onTap, {IconData? icon}) =>
-    CupertinoButton(
-      padding: const EdgeInsets.symmetric(horizontal: 5),
-      onPressed: onTap,
-      child: Row(
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          if (icon != null)
-            Padding(
-              padding: const EdgeInsets.only(right: 4),
-              child: Icon(icon, size: 19),
-            ),
-          Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
-        ],
+Widget act(
+  String label,
+  VoidCallback? onTap, {
+  IconData? icon,
+  bool loading = false,
+}) => CupertinoButton(
+  padding: const EdgeInsets.symmetric(horizontal: 5),
+  onPressed: loading ? null : onTap,
+  child: Row(
+    mainAxisSize: MainAxisSize.min,
+    children: [
+      if (loading)
+        const Padding(
+          padding: EdgeInsets.only(right: 7),
+          child: CupertinoActivityIndicator(radius: 8),
+        )
+      else if (icon != null)
+        Padding(
+          padding: const EdgeInsets.only(right: 4),
+          child: Icon(icon, size: 19),
+        ),
+      Flexible(child: Text(label, overflow: TextOverflow.ellipsis)),
+    ],
+  ),
+);
+
+/// 全宽按钮用于提交当前页面的主要动作。
+Widget primary(String label, VoidCallback? fn, {bool loading = false}) =>
+    SizedBox(
+      width: double.infinity,
+      child: CupertinoButton.filled(
+        onPressed: loading ? null : fn,
+        child: loading
+            ? Semantics(
+                liveRegion: true,
+                child: Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    const CupertinoActivityIndicator(radius: 9),
+                    const SizedBox(width: 8),
+                    Flexible(child: Text(label, textAlign: TextAlign.center)),
+                  ],
+                ),
+              )
+            : Text(label, textAlign: TextAlign.center),
       ),
     );
 
-/// 全宽按钮用于提交当前页面的主要动作。
-Widget primary(String label, VoidCallback? fn) => SizedBox(
-  width: double.infinity,
-  child: CupertinoButton.filled(
-    onPressed: fn,
-    child: Text(label, textAlign: TextAlign.center),
+/// 按发送顺序展示附件；缩略图按小尺寸解码，原 JPEG 用于模型请求。
+Widget screenshotStrip(
+  BuildContext c,
+  List<Uint8List> images,
+  ValueChanged<int>? remove,
+) => SizedBox(
+  height: 126,
+  child: ListView.separated(
+    scrollDirection: Axis.horizontal,
+    itemCount: images.length,
+    separatorBuilder: (_, _) => const SizedBox(width: 8),
+    itemBuilder: (c, i) => Column(
+      children: [
+        ClipRRect(
+          borderRadius: BorderRadius.circular(7),
+          child: Image.memory(
+            images[i],
+            width: 85,
+            height: 78,
+            cacheWidth: 170,
+            fit: BoxFit.cover,
+            semanticLabel: '第 ${i + 1} 张截图',
+            errorBuilder: (_, _, _) => const SizedBox(
+              width: 85,
+              height: 78,
+              child: Icon(CupertinoIcons.photo),
+            ),
+          ),
+        ),
+        act('移除第 ${i + 1} 张', remove == null ? null : () => remove(i)),
+      ],
+    ),
   ),
 );
 

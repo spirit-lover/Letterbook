@@ -19,8 +19,13 @@ void mockDevice(List<String> reads) {
       TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
   var picks = 0;
   messenger.setMockMethodCallHandler(native, (call) async {
-    if (call.method == 'pickChatScreenshot') {
-      return ++picks == 1 ? base64Decode(_jpeg) : null;
+    if (call.method == 'pickChatScreenshots') {
+      return ++picks == 1
+          ? [
+              base64Decode(_jpeg),
+              Uint8List.fromList([...base64Decode(_jpeg), 0]),
+            ]
+          : <Uint8List>[];
     }
     if (call.method == 'readConfig') {
       final feature = (call.arguments as Map)['feature'] as String;
@@ -90,10 +95,10 @@ void main() {
       ),
     );
     await press(t, '添加聊天截图');
-    expect(find.byType(Image), findsOneWidget);
+    expect(find.byType(Image), findsNWidgets(2));
     expect(reads, isEmpty);
-    await press(t, '更换截图');
-    expect(find.byType(Image), findsOneWidget);
+    await press(t, '继续添加截图');
+    expect(find.byType(Image), findsNWidgets(2));
     var calls = 0;
     await http.runWithClient(
       () async {
@@ -105,7 +110,7 @@ void main() {
         await press(t, '生成回复');
         expect(find.textContaining('HTTP 503'), findsOneWidget);
         await press(t, '好');
-        expect(find.byType(Image), findsOneWidget);
+        expect(find.byType(Image), findsNWidgets(2));
         await press(t, '生成三种回复');
         await press(t, '生成回复');
       },
@@ -113,7 +118,12 @@ void main() {
         calls++;
         final body = bodyFor(req, 'reply'),
             parts = body['messages'].last['content'] as List;
+        expect(parts, hasLength(3));
         expect(parts[1]['image_url']['url'], 'data:image/jpeg;base64,$_jpeg');
+        expect(
+          parts[2]['image_url']['url'],
+          'data:image/jpeg;base64,${base64Encode([...base64Decode(_jpeg), 0])}',
+        );
         final payload = jsonDecode(parts[0]['text']);
         expect(payload['message'], '');
         expect(payload['context'].single['text'], '明天再聊');
@@ -134,10 +144,11 @@ void main() {
     expect(j.rows(who, 'message'), hasLength(1));
     expect(j.get(who, 'draft', 'reply')!['options'], hasLength(3));
     expect(j.backup(), isNot(contains(_jpeg)));
-    await press(t, '移除截图');
+    await press(t, '移除第 2 张');
+    await press(t, '移除第 1 张');
     expect(find.byType(Image), findsNothing);
     await press(t, '生成三种回复');
-    expect(find.textContaining('先写下她的消息，或选择一张聊天截图'), findsOneWidget);
+    expect(find.textContaining('先写下她的消息，或选择聊天截图'), findsOneWidget);
   }, skip: demo);
 
   testWidgets('整理原话仅请求记忆整理配置，纯文字请求不含截图', (t) async {

@@ -14,7 +14,8 @@ class ReplyPage extends StatefulWidget {
 
 class _ReplyState extends State<ReplyPage> {
   final input = TextEditingController();
-  Uint8List? screenshot;
+  final screenshots = <Uint8List>[];
+  bool pickingImages = false;
   String persona = 'direct', generatedFor = '';
   List<Doc> options = [];
   Set<String> contextIds = {}, memoryIds = {};
@@ -80,17 +81,26 @@ class _ReplyState extends State<ReplyPage> {
     await persist();
   }
 
-  /// 附件只留在当前人物的回复页，取消更换时保留上一张。
-  Future<void> chooseScreenshot() async {
-    final image = await pickChatScreenshot();
-    if (mounted && image != null) setState(() => screenshot = image);
+  /// 多次选择按顺序追加，取消不会替换或清空原有截图。
+  Future<void> chooseScreenshots() async {
+    if (pickingImages || busy) return;
+    setState(() => pickingImages = true);
+    try {
+      final added = await pickChatScreenshots();
+      if (mounted && added.isNotEmpty) {
+        setState(() => screenshots.addAll(added));
+      }
+    } finally {
+      if (mounted) setState(() => pickingImages = false);
+    }
   }
 
   /// 使用当前输入和勾选项生成候选。演示明确标明固定样例。
   Future<void> generate(Doc p) async {
-    final image = screenshot;
-    if (input.text.trim().isEmpty && image == null) {
-      throw const FormatException('先写下她的消息，或选择一张聊天截图。');
+    if (busy || pickingImages) return;
+    final images = List<Uint8List>.of(screenshots);
+    if (input.text.trim().isEmpty && images.isEmpty) {
+      throw const FormatException('先写下她的消息，或选择聊天截图。');
     }
     final who = widget.who;
     final prompt = input.text,
@@ -102,10 +112,10 @@ class _ReplyState extends State<ReplyPage> {
             .rows(widget.who, 'memory')
             .where((f) => memoryIds.contains(f['id']) && f['status'] == 'saved')
             .toList();
-    await persist();
-    if (!mounted) return;
     setState(() => busy = true);
     try {
+      await persist();
+      if (!mounted) return;
       final List<Doc> result;
       if (demo) {
         result = [
@@ -125,27 +135,31 @@ class _ReplyState extends State<ReplyPage> {
         if (str(config['key']).isEmpty) {
           throw const FormatException('请先在「设置 → 回复助手」配置模型。');
         }
-        if (image != null) {
+        if (images.isNotEmpty) {
+          if (!mounted) return;
+          setState(() => busy = false);
           if (!mounted ||
               !await confirm(
                 context,
-                '发送截图并拟回复？',
-                '完整截图、输入的文字及勾选的参考内容将发给 ${modelUri(config['base']).host} 的 ${config['model']}。',
+                '发送 ${images.length} 张截图并拟回复？',
+                '按顺序选中的完整截图、文字及参考内容将发给 ${modelUri(config['base']).host} 的 ${config['model']}。',
                 yes: '生成回复',
               )) {
             return;
           }
         }
+        if (!mounted) return;
+        setState(() => busy = true);
         result = await ModelService(
           config,
-        ).replies(p, prompt, ctx, facts, screenshot: image);
+        ).replies(p, prompt, ctx, facts, screenshots: images);
       }
       // 即使用户切回原话或另一人物，也把结果存入发起请求的手帐。
       await j.saveDraft(who, {
         'options': result,
         'generatedFor': [
           p['name'],
-          if (image != null) '聊天截图',
+          if (images.isNotEmpty) '${images.length} 张聊天截图',
           if (prompt.isNotEmpty) prompt,
         ].join(' · '),
       });
@@ -177,33 +191,27 @@ class _ReplyState extends State<ReplyPage> {
       field(
         c,
         input,
-        screenshot == null ? '粘贴她的消息，或在下方选截图' : '可补充想回复的重点',
+        screenshots.isEmpty ? '粘贴她的消息，或在下方选截图' : '可补充想回复的重点',
         lines: 3,
         onChange: (_) => guard(c, persist),
       ),
-      if (screenshot != null)
-        Padding(
-          padding: const EdgeInsets.only(top: 10),
-          child: Align(
-            alignment: Alignment.centerLeft,
-            child: Image.memory(
-              screenshot!,
-              height: 108,
-              fit: BoxFit.contain,
-              semanticLabel: '本次回复的聊天截图',
-            ),
-          ),
+      if (screenshots.isNotEmpty)
+        screenshotStrip(
+          c,
+          screenshots,
+          busy || pickingImages
+              ? null
+              : (i) => setState(() => screenshots.removeAt(i)),
         ),
-      Wrap(
-        children: [
-          act(
-            screenshot == null ? '添加聊天截图' : '更换截图',
-            busy ? null : () => guard(c, chooseScreenshot),
-            icon: CupertinoIcons.photo,
-          ),
-          if (screenshot != null)
-            act('移除截图', busy ? null : () => setState(() => screenshot = null)),
-        ],
+      act(
+        pickingImages
+            ? '正在读取截图…'
+            : screenshots.isEmpty
+            ? '添加聊天截图'
+            : '继续添加截图',
+        busy || pickingImages ? null : () => guard(c, chooseScreenshots),
+        icon: CupertinoIcons.photo,
+        loading: pickingImages,
       ),
       heading(
         c,
@@ -229,7 +237,7 @@ class _ReplyState extends State<ReplyPage> {
       if (contextIds.isEmpty && memoryIds.isEmpty)
         txt(
           c,
-          screenshot == null ? '只参考上面的消息和当前人设。' : '将参考聊天截图、文字补充和当前人设。',
+          screenshots.isEmpty ? '只参考上面的消息和当前人设。' : '将参考聊天截图、文字补充和当前人设。',
           size: 15,
           tone: muted,
         ),
@@ -252,7 +260,8 @@ class _ReplyState extends State<ReplyPage> {
             : demo
             ? '查看演示回复'
             : '生成三种回复',
-        busy ? null : () => guard(c, () => generate(p)),
+        busy || pickingImages ? null : () => guard(c, () => generate(p)),
+        loading: busy,
       ),
       if (options.isNotEmpty) ...[
         heading(c, demo ? '演示候选 · 固定样例' : '候选回复'),
@@ -588,6 +597,7 @@ class SettingsPage extends StatefulWidget {
 }
 
 class _SettingsState extends State<SettingsPage> {
+  bool exporting = false, restoring = false;
   late Future<Map<ModelFeature, Doc>> configs = loadConfigs();
 
   /// 各功能分别读取设置，兼容只有一个全局模型的老版本。
@@ -617,21 +627,48 @@ class _SettingsState extends State<SettingsPage> {
     }
   }
 
-  /// 备份覆盖前显式确认，数据库校验通过后才替换。
+  /// 先显示写入状态，再序列化本机手帐，文件选择器取消后恢复按钮。
+  Future<void> exportBackup(Journal j) async {
+    if (demo) throw const FormatException('请在 iPhone 上导出本机备份。');
+    if (exporting || restoring) return;
+    setState(() => exporting = true);
+    bool? saved;
+    try {
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      saved = await native.invokeMethod<bool>('saveJSON', j.backup());
+    } finally {
+      if (mounted) setState(() => exporting = false);
+    }
+    if (saved == true && mounted) await notice(context, '备份已保存');
+  }
+
+  /// 标记文件读取和实际恢复阶段，用户确认后才替换本机数据。
   Future<void> restore(Journal j) async {
     if (demo) throw const FormatException('请在 iPhone 上从「文件」选择备份。');
-    final file = await native.invokeMethod<String>('pickJSON');
-    if (file == null || !mounted) return;
-    if (!await confirm(
-      context,
-      '恢复并替换当前手帐？',
-      '请先导出现有备份。恢复将替换所有本机人物、消息、记忆、人设和草稿，模型密钥保留。',
-      yes: '恢复备份',
-    )) {
-      return;
+    if (exporting || restoring) return;
+    setState(() => restoring = true);
+    try {
+      final file = await native.invokeMethod<String>('pickJSON');
+      if (file == null || !mounted) return;
+      setState(() => restoring = false);
+      if (!await confirm(
+            context,
+            '恢复并替换当前手帐？',
+            '请先导出现有备份。恢复将替换所有本机人物、消息、记忆、人设和草稿，模型密钥保留。',
+            yes: '恢复备份',
+          ) ||
+          !mounted) {
+        return;
+      }
+      setState(() => restoring = true);
+      await WidgetsBinding.instance.endOfFrame;
+      if (!mounted) return;
+      await j.restore(file);
+      if (mounted) Navigator.popUntil(context, (r) => r.isFirst);
+    } finally {
+      if (mounted) setState(() => restoring = false);
     }
-    await j.restore(file);
-    if (mounted) Navigator.popUntil(context, (r) => r.isFirst);
   }
 
   /// 模型绑定、人设与数据备份共享原有的设置入口。
@@ -674,15 +711,20 @@ class _SettingsState extends State<SettingsPage> {
       txt(c, '备份是明文 JSON，包含私人原话，请存到你信任的位置。', tone: muted, size: 14),
       line(
         c,
-        '导出完整备份',
+        exporting ? '正在导出备份…' : '导出完整备份',
         '包含人物、原话、记忆、人设和草稿',
-        tap: () => guard(c, () async {
-          if (demo) throw const FormatException('请在 iPhone 上导出本机备份。');
-          final ok = await native.invokeMethod<bool>('saveJSON', j.backup());
-          if (ok == true && c.mounted) await notice(c, '备份已保存');
-        }),
+        end: exporting ? const CupertinoActivityIndicator() : null,
+        tap: exporting || restoring
+            ? null
+            : () => guard(c, () => exportBackup(j)),
       ),
-      line(c, '恢复备份', '从文件恢复全部手帐', tap: () => guard(c, () => restore(j))),
+      line(
+        c,
+        restoring ? '正在处理备份…' : '恢复备份',
+        '从文件恢复全部手帐',
+        end: restoring ? const CupertinoActivityIndicator() : null,
+        tap: exporting || restoring ? null : () => guard(c, () => restore(j)),
+      ),
     ]);
   }
 }
@@ -699,6 +741,7 @@ class _FeatureModelSettings extends StatefulWidget {
 }
 
 class _FeatureModelSettingsState extends State<_FeatureModelSettings> {
+  bool saving = false;
   late final base = TextEditingController(text: str(widget.initial['base']));
   late final keyInput = TextEditingController(text: str(widget.initial['key']));
   late String model = str(widget.initial['model']);
@@ -777,20 +820,27 @@ class _FeatureModelSettingsState extends State<_FeatureModelSettings> {
             tap: () => guard(c, pickModel),
           ),
         act(
-          '保存模型配置',
-          model.isEmpty || keyInput.text.trim().isEmpty
+          saving ? '正在保存…' : '保存模型配置',
+          saving || model.isEmpty || keyInput.text.trim().isEmpty
               ? null
               : () => guard(c, () async {
-                  await writeConfig(
-                    widget.feature,
-                    base.text,
-                    model,
-                    keyInput.text,
-                  );
-                  if (c.mounted && ModalRoute.of(c)?.isCurrent == true) {
-                    Navigator.pop(c, true);
+                  if (saving) return;
+                  setState(() => saving = true);
+                  try {
+                    await writeConfig(
+                      widget.feature,
+                      base.text,
+                      model,
+                      keyInput.text,
+                    );
+                    if (c.mounted && ModalRoute.of(c)?.isCurrent == true) {
+                      Navigator.pop(c, true);
+                    }
+                  } finally {
+                    if (mounted) setState(() => saving = false);
                   }
                 }),
+          loading: saving,
         ),
       ],
     ]);

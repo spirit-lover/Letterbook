@@ -5,7 +5,7 @@ import 'package:letterbook/journal.dart';
 
 /// 通过用户能点到的入口验证四条主路径。
 void main() {
-  testWidgets('新建手帐后可记下原话并离线分类', (t) async {
+  testWidgets('新建手帐后从截图开始录入', (t) async {
     final j = await Journal.open(memory: true);
     await t.pumpWidget(LetterApp(j));
     await t.tap(find.text('新建人物档案'));
@@ -16,18 +16,10 @@ void main() {
     expect(find.text('阿禾'), findsOneWidget);
     await t.tap(find.text('记一条'));
     await t.pumpAndSettle();
-    await t.enterText(find.byType(CupertinoTextField).first, '我喜欢三分糖');
-    await t.ensureVisible(find.text('只保存原话'));
-    await t.tap(find.text('只保存原话'));
-    await t.pumpAndSettle();
-    await t.tap(find.text('喜好与忌口'));
-    await t.pumpAndSettle();
-    final btn = find.text('保存到阿禾的手帐');
-    await t.ensureVisible(btn);
-    await t.tap(btn);
-    await t.pumpAndSettle();
-    expect(find.text('我喜欢三分糖'), findsOneWidget);
-    expect(j.rows(j.current, 'message').length, 1);
+    expect(find.text('选择聊天截图'), findsOneWidget);
+    expect(find.byType(CupertinoTextField), findsNothing);
+    expect(find.textContaining('保存到阿禾'), findsNothing);
+    expect(j.rows(j.current, 'message'), isEmpty);
   });
   testWidgets('手帐分类、身份切换和原视频关联可达', (t) async {
     final j = await Journal.open(memory: true);
