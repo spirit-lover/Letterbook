@@ -517,7 +517,7 @@ class _PickerState extends State<MessagePicker> {
   }
 }
 
-/// 整理前用户可对照即将发送的原文，每批最多 20 条。
+/// 整理前核对待发送的原话，再按模型可接受的大小分批处理。
 class OrganizePage extends StatefulWidget {
   const OrganizePage(this.who, {this.initial, this.importIds, super.key});
   final String who;
@@ -555,26 +555,26 @@ class _OrganizeState extends State<OrganizePage> {
       if (!await confirm(
         context,
         '发送所选 ${messages.length} 条原话？',
-        '发送到 ${modelUri(config['base']).host} 的 ${config['model']}。内容包括勾选的原文、说话人、日期与分享标题。',
+        '分批发送到 ${modelUri(config['base']).host} 的 ${config['model']}。内容包括勾选的原文、说话人、日期与分享标题。',
         yes: '开始整理',
       )) {
         return;
       }
       if (!mounted) return;
-      setState(() => busy = true);
-      for (var i = 0; i < messages.length; i += 20) {
-        final batch = messages.skip(i).take(20).toList();
-        if (mounted) {
-          setState(
-            () => progress =
-                '正在整理 ${i + 1}–${i + batch.length} / ${messages.length}',
-          );
-        }
-        final facts = await service.extract(batch);
-        await j.archive(who, batch, facts);
-        if (mounted) {
-          setState(() => ids.removeAll(batch.map((m) => m['id'] as String)));
-        }
+      var completed = 0;
+      setState(() {
+        busy = true;
+        progress = '正在整理 0 / ${messages.length} 条';
+      });
+      await for (final batch in service.extractBatches(messages)) {
+        // 只在本地事务成功后移除选择，中途失败仍可从剩余原话继续。
+        await j.archive(who, batch.messages, batch.facts);
+        if (!mounted) return;
+        completed += batch.messages.length;
+        setState(() {
+          ids.removeAll(batch.messages.map((m) => m['id'] as String));
+          progress = '正在整理 $completed / ${messages.length} 条';
+        });
       }
       if (mounted) {
         setState(() => busy = false);

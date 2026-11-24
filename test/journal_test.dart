@@ -271,6 +271,42 @@ void main() {
     }, client: client);
     expect((await service.extract([m])).single['source'], m['id']);
   });
+  test('批量整理同时限制条数和字节，超长单条仍原样尝试', () async {
+    final selected = [
+      for (var i = 0; i < 20; i++) manualMessage('微信', her, '原话 $i'),
+      for (var i = 0; i < 3; i++) manualMessage('微信', her, '茶' * 1200),
+      manualMessage('微信', her, '茶' * 3000),
+    ];
+    final requests = <List<dynamic>>[];
+    final client = MockClient((req) async {
+      final body = jsonDecode(utf8.decode(req.bodyBytes));
+      final content = jsonDecode(body['messages'].last['content']);
+      requests.add(content['messages']);
+      return http.Response(
+        jsonEncode({
+          'choices': [
+            {
+              'message': {'content': '{"facts":[]}'},
+            },
+          ],
+        }),
+        200,
+      );
+    });
+    final service = ModelService({
+      'base': 'https://fixture.invalid/v1',
+      'key': 'test-only',
+      'model': 'fixture',
+    }, client: client);
+
+    final batches = await service.extractBatches(selected).toList();
+    expect(requests.map((batch) => batch.length), [20, 2, 1, 1]);
+    expect(
+      requests.expand((batch) => batch.map((m) => m['text'])),
+      selected.map((m) => m['text']),
+    );
+    expect(batches.expand((batch) => batch.messages), selected);
+  });
   test('裸分享的标题不会成为偏好，重新导入可补充人工关联', () async {
     final j = await Journal.open(memory: true);
     await j.addPerson('禾');

@@ -119,6 +119,11 @@ List<Doc> modelExcerpts(List<Doc> selected) {
   ];
 }
 
+/// 只有确认是内容大小或输出长度问题时，整理流程才会缩小批次。
+class _ModelContentLimit extends FormatException {
+  const _ModelContentLimit(super.message);
+}
+
 /// 调用用户配置的兼容接口。禁止 HTTP 重定向携带私密聊天或凭据。
 class ModelService {
   ModelService(this.config, {this.client});
@@ -271,11 +276,23 @@ class ModelService {
       if (response.statusCode < 200 || response.statusCode >= 300) {
         // 仅展示已知错误码对应的提示，不回显供应商响应或认证信息。
         var reason = '请核对设置或稍后重试。';
+        var contentLimit = response.statusCode == 413;
         try {
           final body = jsonDecode(utf8.decode(response.bodyBytes));
-          final code = body is Map && body['error'] is Map
-              ? body['error']['code']
-              : null;
+          final error = body is Map && body['error'] is Map
+              ? body['error'] as Map
+              : const {};
+          final code = error['code'];
+          if ([400, 422].contains(response.statusCode)) {
+            // 有的兼容服务只在错误说明里报告上下文限制。
+            final detail = str(error['message']).toLowerCase();
+            contentLimit =
+                code == 'context_length_exceeded' ||
+                code == 'input_length_exceeded' ||
+                detail.contains('maximum context length') ||
+                detail.contains('context length exceeded') ||
+                detail.contains('range of input length');
+          }
           reason = switch (code) {
             'insufficient_quota' => '项目可用额度不足，请检查 API 账单。',
             'invalid_api_key' => '密钥未通过认证，请检查当前模型服务的密钥。',
@@ -293,10 +310,19 @@ class ModelService {
             [400, 415, 422].contains(response.statusCode)) {
           reason = '$reason 发送聊天截图需要支持图片输入的模型。';
         }
+        if (contentLimit && screenshots.isEmpty) {
+          throw _ModelContentLimit(
+            '内容超出当前模型服务的请求限制（HTTP ${response.statusCode}）。',
+          );
+        }
         throw FormatException('模型服务返回 HTTP ${response.statusCode}，$reason');
       }
       final data = jsonDecode(utf8.decode(response.bodyBytes));
-      final raw = data['choices'][0]['message']['content'] as String;
+      final choice = data['choices'][0];
+      if (choice['finish_reason'] == 'length') {
+        throw const _ModelContentLimit('当前模型的输出达到长度上限。');
+      }
+      final raw = choice['message']['content'] as String;
       final clean = raw
           .trim()
           .replaceFirst(RegExp(r'^```(?:json)?\s*'), '')
@@ -369,6 +395,41 @@ class ModelService {
       }
     }
     return bubbles;
+  }
+
+  /// 顺序返回成功的整理批次，让调用方先保存结果，再发送剩余原话。
+  Stream<({List<Doc> messages, List<Doc> facts})> extractBatches(
+    List<Doc> selected,
+  ) async* {
+    // 同时限制条数与文本体积，给指令、结构定义和模型输出留出空间。
+    const excerptByteBudget = 8 * 1024;
+    var maxMessages = 20;
+    var start = 0;
+    while (start < selected.length) {
+      var end = start;
+      var bytes = 0;
+      while (end < selected.length && end - start < maxMessages) {
+        bytes += utf8.encode(jsonEncode(excerpt(selected[end]))).length;
+        // 单条超出本地预算也原样尝试，避免截断可能用于核对的原话。
+        if (end > start && bytes > excerptByteBudget) break;
+        end++;
+      }
+      final messages = selected.sublist(start, end);
+      try {
+        final facts = await extract(messages);
+        yield (messages: messages, facts: facts);
+        start = end;
+      } on _ModelContentLimit {
+        if (messages.length == 1) {
+          throw FormatException(
+            '按时间从早到晚，第 ${start + 1} 条原话单独整理仍超出模型限制。'
+            '可以取消选择这条后继续，或在设置中更换模型。',
+          );
+        }
+        // 从同一条原话重新开始，后续请求沿用缩小后的批次上限。
+        maxMessages = messages.length ~/ 2;
+      }
+    }
   }
 
   /// 只接受可追溯的候选项，后续事务再次验证原文和说话人。

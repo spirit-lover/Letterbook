@@ -193,4 +193,86 @@ void main() {
     expect(reads, ['memory']);
     expect(j.rows(j.current, 'memory').single['summary'], '喜欢乌龙茶');
   }, skip: demo);
+
+  testWidgets('整理超限时缩小批次，中断后只继续未保存的原话', (t) async {
+    mockDevice([]);
+    final j = await Journal.open(memory: true);
+    await j.addPerson('乙');
+    final who = j.current;
+    final messages = [
+      for (var i = 0; i < 24; i++)
+        manualMessage(
+          '微信',
+          her,
+          '原话 $i',
+          time: DateTime.utc(2025, 1, 1, 0, i).toIso8601String(),
+        ),
+    ];
+    await j.importMessages(who, messages);
+    await t.pumpWidget(
+      Shelf(
+        journal: j,
+        child: CupertinoApp(home: OrganizePage(who)),
+      ),
+    );
+    final sizes = <int>[], processed = <String>[];
+    await http.runWithClient(
+      () async {
+        await press(t, '选中筛选结果');
+        await press(t, '整理所选 24 条');
+        await press(t, '开始整理');
+        expect(find.textContaining('HTTP 429'), findsOneWidget);
+        expect(sizes, [20, 10, 5, 2, 2]);
+        expect(j.rows(who, 'memory').single['sources'], [messages.first['id']]);
+        await press(t, '好');
+        await press(t, '整理所选 22 条');
+        await press(t, '开始整理');
+        expect(find.text('整理完成'), findsOneWidget);
+      },
+      () => MockClient((req) async {
+        final body = bodyFor(req, 'memory');
+        final batch =
+            (jsonDecode(body['messages'].last['content'])['messages'] as List);
+        sizes.add(batch.length);
+        switch (sizes.length) {
+          case 1:
+            return http.Response('Payload Too Large', 413);
+          case 2:
+            return http.Response(
+              '{"error":{"code":"context_length_exceeded"}}',
+              400,
+            );
+          case 3:
+            return http.Response(
+              '{"choices":[{"finish_reason":"length"}]}',
+              200,
+            );
+          case 5:
+            expect(j.rows(who, 'memory'), hasLength(1));
+            return http.Response(
+              '{"error":{"code":"rate_limit_exceeded"}}',
+              429,
+            );
+          default:
+            processed.addAll(batch.map((m) => m['text'] as String));
+            return answer({
+              'facts': [
+                if (sizes.length == 4)
+                  {
+                    'source': 'm1',
+                    'topic': '生活细节',
+                    'slot': '测试记录',
+                    'summary': '测试记录',
+                    'subject': 'speaker',
+                    'clear': true,
+                  },
+              ],
+            });
+        }
+      }),
+    );
+    expect(sizes, [20, 10, 5, 2, 2, 20, 2]);
+    expect(processed, messages.map((m) => m['text']));
+    expect(j.rows(who, 'message'), hasLength(24));
+  }, skip: demo);
 }

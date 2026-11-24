@@ -1,6 +1,7 @@
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:letterbook/app.dart';
+import 'package:letterbook/domain.dart';
 import 'package:letterbook/journal.dart';
 
 /// 通过用户能点到的入口验证四条主路径。
@@ -47,6 +48,100 @@ void main() {
     await t.pumpAndSettle();
     expect(find.text('溪边的周末露营地'), findsOneWidget);
   });
+  testWidgets('聊天上下文左右分列，按时间显示并可切换当前消息', (t) async {
+    await t.binding.setSurfaceSize(const Size(375, 812));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final j = await Journal.open(memory: true);
+    await j.addPerson('阿禾');
+    final who = j.current;
+    final before = manualMessage(
+      '微信',
+      her,
+      '明天要去看展吗？',
+      time: '2025-01-01T13:15:00',
+    );
+    final current = manualMessage(
+      '微信',
+      me,
+      '好呀，下午见。',
+      time: '2025-01-02T14:30:00',
+    );
+    final after = manualMessage(
+      '微信',
+      her,
+      '我来买票。',
+      time: '2025-01-02T15:00:00',
+    );
+    await j.importMessages(who, [
+      after,
+      current,
+      before,
+      {
+        ...before,
+        'id': 'another-chat',
+        'chat': 'another-chat',
+        'text': '另一段会话',
+      },
+      manualMessage('抖音', her, '另一平台消息', time: '2025-01-02T15:00:00'),
+    ]);
+    await t.pumpWidget(
+      Shelf(
+        journal: j,
+        child: CupertinoApp(home: QuotePage(who, current['id'])),
+      ),
+    );
+    await t.pumpAndSettle();
+    final left = t.getCenter(find.text(before['text']));
+    final right = t.getCenter(find.text(current['text']));
+    expect(left.dx, lessThan(375 / 2));
+    expect(right.dx, greaterThan(375 / 2));
+    expect(left.dy, lessThan(right.dy));
+    expect(right.dy, lessThan(t.getCenter(find.text(after['text'])).dy));
+    expect(find.text('2025.01.02'), findsOneWidget);
+    expect(find.text('另一段会话'), findsNothing);
+    expect(find.text('另一平台消息'), findsNothing);
+    expect(t.getCenter(find.text('当前消息')).dx, greaterThan(375 / 2));
+
+    await t.tap(find.text(after['text']));
+    await t.pumpAndSettle();
+    expect(t.getCenter(find.text('当前消息')).dx, lessThan(375 / 2));
+    expect(t.takeException(), isNull);
+  });
+
+  testWidgets('深色横屏放大文字时，打开详情能定位到长前文后的当前消息', (t) async {
+    await t.binding.setSurfaceSize(const Size(812, 375));
+    t.platformDispatcher.textScaleFactorTestValue = 2;
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    addTearDown(t.platformDispatcher.clearTextScaleFactorTestValue);
+    final j = await Journal.open(memory: true);
+    await j.addPerson('阿禾');
+    final who = j.current;
+    final current = manualMessage(
+      '微信',
+      me,
+      '收到，等你消息。',
+      time: '2025-01-02T14:31:00',
+    );
+    await j.importMessages(who, [
+      manualMessage('微信', her, '这是需要保留的前文。' * 80, time: '2025-01-02T14:30:00'),
+      current,
+    ]);
+    await t.pumpWidget(
+      Shelf(
+        journal: j,
+        child: CupertinoApp(
+          theme: const CupertinoThemeData(brightness: Brightness.dark),
+          home: QuotePage(who, current['id']),
+        ),
+      ),
+    );
+    await t.pumpAndSettle();
+    final anchor = t.getCenter(find.text('当前消息'));
+    expect(anchor.dy, inInclusiveRange(44, 350));
+    expect(t.getCenter(find.text(current['text'])).dy, lessThan(375));
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets('换人设保留消息，草稿不会写进聊天', (t) async {
     final j = await Journal.open(memory: true);
     await seedDemo(j);
