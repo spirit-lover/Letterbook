@@ -11,6 +11,21 @@ class Home extends StatefulWidget {
 
 class _HomeState extends State<Home> {
   int tab = 0;
+  bool checkedTask = false;
+
+  /// 冷启动后打开仍有检查点的任务，自动查询 OpenAI 或继续本地入账。
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    if (checkedTask) return;
+    checkedTask = true;
+    final task = Shelf.of(context).organizeTask;
+    if (!demo && task != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) push(context, OrganizePage(task['who']));
+      });
+    }
+  }
 
   /// 进入已有档案或建立第一本手帐。
   Future<void> people(Journal j) async {
@@ -287,7 +302,7 @@ class _Cover extends StatelessWidget {
   const _Cover(this.m);
   final Doc m;
 
-  /// 封面只接受 HTTPS，失败时保留图标和旁边标题。
+  /// 点 HTTPS 封面可预览原图，点旁边的标题仍走分享或原话入口。
   @override
   Widget build(BuildContext c) {
     final u = webUrl(m['cover']);
@@ -299,10 +314,17 @@ class _Cover extends StatelessWidget {
         height: 52,
         color: col(c, panel),
         child: u.startsWith('https://')
-            ? Image.network(
-                u,
-                fit: BoxFit.cover,
-                errorBuilder: (_, _, _) => icon,
+            ? CupertinoButton(
+                padding: EdgeInsets.zero,
+                onPressed: () => previewImage(c, NetworkImage(u), '分享封面'),
+                child: Image.network(
+                  u,
+                  width: 52,
+                  height: 52,
+                  fit: BoxFit.cover,
+                  semanticLabel: '预览分享封面',
+                  errorBuilder: (_, _, _) => icon,
+                ),
               )
             : icon,
       ),
@@ -360,6 +382,7 @@ class FactPage extends StatelessWidget {
   Widget build(BuildContext c) {
     final j = Shelf.of(c), f = j.get(who, 'memory', id);
     if (f == null) return sheet(c, '记忆', []);
+    final name = str(j.get('', 'person', who)?['name']);
     final others = j
         .rows(who, 'memory')
         .where(
@@ -376,7 +399,14 @@ class FactPage extends StatelessWidget {
       txt(c, f['summary'], size: 26, weight: FontWeight.bold),
       heading(c, '原话依据'),
       for (final sid in f['sources'])
-        if (j.get(who, 'message', sid) case final m?) messageRow(c, who, m),
+        if (j.get(who, 'message', sid) case final m?)
+          _chatBubble(
+            c,
+            name,
+            m,
+            showOrigin: true,
+            onTap: () => push(c, QuotePage(who, sid)),
+          ),
       if (others.isNotEmpty) ...[
         heading(c, '同一主题的其他说法'),
         for (final o in others)
@@ -451,9 +481,14 @@ class _EditFactState extends State<EditFact> {
 }
 
 /// 原话按真实时间排序，同时间保持稳定顺序。
-List<Doc> ordered(Journal j, String who) =>
-    j.rows(who, 'message')
-      ..sort((a, b) => str(a['time']).compareTo(str(b['time'])));
+List<Doc> ordered(Journal j, String who) {
+  final messages = j.rows(who, 'message').indexed.toList();
+  messages.sort((a, b) {
+    final byTime = str(a.$2['time']).compareTo(str(b.$2['time']));
+    return byTime == 0 ? a.$1.compareTo(b.$1) : byTime;
+  });
+  return [for (final (_, message) in messages) message];
+}
 
 /// 原话列表支持分享筛选、搜索与批量整理。
 class Sources extends StatefulWidget {
@@ -528,239 +563,184 @@ class _SourcesState extends State<Sources> {
   }
 }
 
-/// 原话详情只关联同一人物、平台和会话的前后文。
+/// 从原话或证据进入同一会话的完整聊天历史。
 class QuotePage extends StatefulWidget {
   const QuotePage(this.who, this.id, {super.key});
   final String who, id;
 
-  /// 每次进入原话详情时，独立定位到对应的消息。
+  /// 保留滚动位置和当前操作的原话。
   @override
   State<QuotePage> createState() => _QuotePageState();
 }
 
 class _QuotePageState extends State<QuotePage> {
-  final _currentMessage = GlobalKey();
+  late String _current = widget.id, _anchor = widget.id;
+  late List<Doc> _thread;
+  int _position = 0;
 
-  /// 布局后对齐当前消息的开头，前文过长时也能直接找到原话。
+  /// 仅在档案更新时重读会话，点击气泡时复用已排序的历史。
   @override
-  void initState() {
-    super.initState();
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      final anchor = _currentMessage.currentContext;
-      if (anchor != null) Scrollable.ensureVisible(anchor, alignment: .34);
-    });
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    final j = Shelf.of(context);
+    final source = j.get(widget.who, 'message', widget.id);
+    _thread = source == null
+        ? []
+        : ordered(
+            j,
+            widget.who,
+          ).where((m) => _chatKey(m) == _chatKey(source)).toList();
   }
 
-  /// 把前后两条和当前消息按时间放在同一段对话内，保留分享及其他原话入口。
-  @override
-  Widget build(BuildContext c) {
-    final who = widget.who, id = widget.id;
-    final j = Shelf.of(c), m = j.get(who, 'message', id);
-    if (m == null) return sheet(c, '原话', []);
-    final name = str(j.get('', 'person', who)?['name']);
-    final thread = ordered(j, who)
-            .where(
-              (x) => x['chat'] == m['chat'] && x['platform'] == m['platform'],
-            )
-            .toList(),
-        i = thread.indexWhere((x) => x['id'] == id);
-    final around = thread.sublist(
-      (i - 2).clamp(0, thread.length),
-      (i + 3).clamp(0, thread.length),
-    );
-    final linked = [
-      ?j.get(who, 'message', str(m['reply'])),
-      ...thread.where((x) => x['reply'] == id),
-    ];
-    final detail = <Widget>[
-      Wrap(
-        alignment: WrapAlignment.spaceBetween,
-        crossAxisAlignment: WrapCrossAlignment.center,
-        spacing: 16,
-        runSpacing: 4,
-        children: [
-          txt(c, '聊天上下文', size: 21, weight: FontWeight.w600),
-          txt(c, str(m['platform']), size: 14, tone: muted),
-        ],
-      ),
-      const SizedBox(height: 12),
-      DecoratedBox(
-        decoration: BoxDecoration(
-          color: col(c, _chatSurface),
-          border: Border.all(color: col(c, rule)),
-          borderRadius: BorderRadius.circular(16),
-        ),
-        child: Padding(
-          padding: const EdgeInsets.fromLTRB(12, 14, 12, 16),
+  /// 点击关联原话或定位按钮时，在当前页重新对齐到目标。
+  void _jumpTo(String id) => setState(() {
+    _current = _anchor = id;
+    _position++;
+  });
+
+  /// 保留分享缩略图与外链入口，整段历史中的卡片都能打开。
+  Widget _shareCard(BuildContext c, Doc message) {
+    final url = webUrl(message['url']), title = str(message['title']);
+    final content = Row(
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        _Cover(message),
+        const SizedBox(width: 8),
+        Flexible(
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
             children: [
-              for (var index = 0; index < around.length; index++) ...[
-                if (index == 0 ||
-                    dateLabel(around[index]['time']) !=
-                        dateLabel(around[index - 1]['time']))
-                  Padding(
-                    padding: EdgeInsets.only(
-                      top: index == 0 ? 0 : 8,
-                      bottom: 12,
-                    ),
-                    child: txt(
-                      c,
-                      dateLabel(around[index]['time']),
-                      size: 13,
-                      tone: muted,
-                    ),
-                  ),
-                _quoteBubble(
-                  c,
-                  who,
-                  name,
-                  around[index],
-                  current: around[index]['id'] == id ? _currentMessage : null,
-                ),
-              ],
-              if (around.length == 1)
-                Padding(
-                  padding: const EdgeInsets.only(top: 4),
-                  child: txt(c, '当前会话还没有其他原话。', size: 14, tone: muted),
-                ),
+              txt(
+                c,
+                title.isEmpty || title == _chatText(message) ? '分享链接' : title,
+                size: 14,
+              ),
+              txt(c, url.isEmpty ? '导出文件未附带链接' : '打开分享', size: 13, tone: muted),
             ],
           ),
         ),
-      ),
-      if (m['share'] == true) ...[
-        heading(c, '分享内容'),
-        line(
-          c,
-          str(m['title']).isEmpty ? '分享链接' : m['title'],
-          str(m['url']).isEmpty ? '导出文件没有附带链接' : m['url'],
-          leading: _Cover(m),
-          tap: str(m['url']).isEmpty
-              ? null
-              : () => guard(c, () async {
-                  if (demo) {
-                    await Clipboard.setData(ClipboardData(text: m['url']));
-                    if (c.mounted) await notice(c, '链接已复制');
-                  } else {
-                    await native.invokeMethod('openURL', m['url']);
-                  }
-                }),
-        ),
       ],
-      if (linked.isNotEmpty) ...[
-        heading(c, '关联的分享与留言'),
-        for (final x in linked) messageRow(c, who, x),
-      ],
-      const SizedBox(height: 18),
-      CupertinoButton.filled(
-        // 深色主题的强调色更浅，使用深色纸面对比按钮文字。
-        foregroundColor: col(c, paper),
-        onPressed: () => push(c, ReplyPage(who, source: m, standalone: true)),
-        child: const Text('帮我回', textAlign: TextAlign.center),
-      ),
-      act('整理这句原话', () => push(c, OrganizePage(who, initial: id))),
-    ];
-    return sheet(c, '原话', [
-      Center(
-        child: ConstrainedBox(
-          constraints: const BoxConstraints(maxWidth: 640),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.stretch,
-            children: detail,
-          ),
-        ),
-      ),
-    ]);
-  }
-}
-
-const _chatSurface = CupertinoDynamicColor.withBrightness(
-  color: Color(0xfff1eee5),
-  darkColor: Color(0xff282621),
-);
-const _ownBubble = CupertinoDynamicColor.withBrightness(
-  color: Color(0xffe3ead9),
-  darkColor: Color(0xff353f30),
-);
-
-/// 以存档的说话人决定位置，当前消息提供文字标记和滚动锚点。
-Widget _quoteBubble(
-  BuildContext c,
-  String who,
-  String name,
-  Doc message, {
-  GlobalKey? current,
-}) {
-  final own = message['speaker'] == me;
-  final side = own ? Alignment.centerRight : Alignment.centerLeft;
-  final body = str(message['text']), title = str(message['title']);
-  final time = DateTime.tryParse(str(message['time']))?.toLocal();
-  final bubble = Column(
-    mainAxisSize: MainAxisSize.min,
-    crossAxisAlignment: own ? CrossAxisAlignment.end : CrossAxisAlignment.start,
-    children: [
-      Padding(
-        key: current,
-        padding: const EdgeInsets.fromLTRB(4, 0, 4, 5),
-        child: Wrap(
-          alignment: own ? WrapAlignment.end : WrapAlignment.start,
-          spacing: 8,
-          runSpacing: 2,
-          children: [
-            txt(
-              c,
-              own ? me : (name.isEmpty ? '对方' : name),
-              size: 13,
-              tone: muted,
-              weight: FontWeight.w600,
+    );
+    return Padding(
+      padding: const EdgeInsets.only(top: 6),
+      child: url.isEmpty
+          ? content
+          : CupertinoButton(
+              padding: EdgeInsets.zero,
+              onPressed: () => guard(c, () async {
+                if (demo) {
+                  await Clipboard.setData(ClipboardData(text: url));
+                  if (c.mounted) await notice(c, '链接已复制');
+                } else {
+                  await native.invokeMethod('openURL', url);
+                }
+              }),
+              child: content,
             ),
-            if (time != null)
-              txt(
-                c,
-                '${time.hour.toString().padLeft(2, '0')}:${time.minute.toString().padLeft(2, '0')}',
-                size: 13,
-                tone: muted,
-              ),
-            if (current != null)
-              txt(c, '当前消息', size: 13, tone: rust, weight: FontWeight.w600),
-          ],
-        ),
+    );
+  }
+
+  /// 同页浏览完整会话，底部操作始终对应当前选中的气泡。
+  @override
+  Widget build(BuildContext c) {
+    final who = widget.who, j = Shelf.of(c);
+    final current = j.get(who, 'message', _current);
+    if (current == null || _thread.isEmpty) return sheet(c, '聊天上下文', []);
+    final name = str(j.get('', 'person', who)?['name']);
+    final linked = {
+      for (final m in _thread)
+        if (m['id'] != _current &&
+            (m['id'] == current['reply'] || m['reply'] == _current))
+          m['id'] as String: _chatText(m),
+    };
+    return CupertinoPageScaffold(
+      backgroundColor: col(c, paper),
+      navigationBar: CupertinoNavigationBar(
+        middle: const Text('聊天上下文'),
+        backgroundColor: col(c, paper),
       ),
-      Container(
-        padding: const EdgeInsets.symmetric(horizontal: 13, vertical: 10),
-        decoration: BoxDecoration(
-          color: col(c, own ? _ownBubble : panel),
-          border: Border.all(color: col(c, current == null ? rule : rust)),
-          borderRadius: BorderRadius.only(
-            topLeft: Radius.circular(own ? 14 : 4),
-            topRight: Radius.circular(own ? 4 : 14),
-            bottomLeft: const Radius.circular(14),
-            bottomRight: const Radius.circular(14),
+      child: SafeArea(
+        child: Center(
+          child: ConstrainedBox(
+            constraints: const BoxConstraints(maxWidth: 640),
+            child: Padding(
+              padding: const EdgeInsets.symmetric(horizontal: 16),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.stretch,
+                children: [
+                  Wrap(
+                    crossAxisAlignment: WrapCrossAlignment.center,
+                    alignment: WrapAlignment.spaceBetween,
+                    spacing: 8,
+                    children: [
+                      txt(
+                        c,
+                        [
+                          current['platform'],
+                          dateLabel(current['time']),
+                        ].join(' · '),
+                        size: 14,
+                        tone: muted,
+                      ),
+                      if (linked.isNotEmpty)
+                        act('关联的分享与留言', () async {
+                          final id = await choose(c, '定位到关联消息', linked);
+                          if (id != null && mounted) _jumpTo(id);
+                        }),
+                      act('定位当前', () => _jumpTo(_current)),
+                    ],
+                  ),
+                  Expanded(
+                    child: _ChatHistory(
+                      key: ValueKey(_position),
+                      messages: _thread,
+                      startAt: _thread.indexWhere((m) => m['id'] == _anchor),
+                      itemBuilder: (c, m) => _chatBubble(
+                        c,
+                        name,
+                        m,
+                        current: m['id'] == _current,
+                        onTap: () => setState(() => _current = m['id']),
+                        attachment: m['share'] == true
+                            ? _shareCard(c, m)
+                            : null,
+                      ),
+                    ),
+                  ),
+                  Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 8),
+                    child: Row(
+                      children: [
+                        Expanded(
+                          child: act(
+                            '整理这句原话',
+                            () => push(c, OrganizePage(who, initial: _current)),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        Expanded(
+                          child: CupertinoButton.filled(
+                            // 深色主题使用深色按钮文字，保持对比度。
+                            foregroundColor: col(c, paper),
+                            onPressed: () => push(
+                              c,
+                              ReplyPage(who, source: current, standalone: true),
+                            ),
+                            child: const Text(
+                              '帮我回',
+                              textAlign: TextAlign.center,
+                            ),
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+            ),
           ),
         ),
-        child: txt(
-          c,
-          body.isNotEmpty ? body : (title.isNotEmpty ? title : '分享内容'),
-          size: 16,
-        ),
       ),
-    ],
-  );
-  return Padding(
-    padding: const EdgeInsets.only(bottom: 12),
-    child: LayoutBuilder(
-      builder: (c, bounds) => Align(
-        alignment: side,
-        child: ConstrainedBox(
-          constraints: BoxConstraints(maxWidth: bounds.maxWidth * .86),
-          child: current != null
-              ? bubble
-              : CupertinoButton(
-                  padding: EdgeInsets.zero,
-                  onPressed: () => push(c, QuotePage(who, message['id'])),
-                  child: bubble,
-                ),
-        ),
-      ),
-    ),
-  );
+    );
+  }
 }

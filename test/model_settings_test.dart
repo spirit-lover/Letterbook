@@ -86,7 +86,7 @@ void main() {
   testWidgets('先输入 Key、获取可搜索的账号目录、选中后保存并回填', (t) async {
     final stored = <String, dynamic>{}, features = <String, dynamic>{};
     await openSettings(t, stored, features: features);
-    expect(find.text('未配置'), findsNWidgets(3));
+    expect(find.text('未配置'), findsNWidgets(4));
     await t.tap(find.text('回复助手'));
     await t.pumpAndSettle();
     expect(find.text('API Key'), findsNothing);
@@ -139,7 +139,7 @@ void main() {
       'model': 'gpt-6.2-sol',
     });
     expect(find.text('OpenAI · gpt-6.2-sol'), findsOneWidget);
-    expect(find.text('未配置'), findsNWidgets(2));
+    expect(find.text('未配置'), findsNWidgets(3));
     await t.tap(find.text('回复助手'));
     await t.pumpAndSettle();
     await t.enterText(key, 'another');
@@ -148,6 +148,52 @@ void main() {
     await selectOption(t, '模型厂家', 'DeepSeek');
     expect(t.widget<CupertinoTextField>(key).controller!.text, isEmpty);
     expect(features['reply']['key'], 'fixture-openai');
+  });
+  testWidgets('批处理独立配置且仅显示支持 Batch 的账号模型，原样保存快照 ID', (t) async {
+    final features = <String, dynamic>{
+      'memory': {
+        'base': 'https://memory.example',
+        'model': 'old',
+        'key': 'unused',
+      },
+    };
+    await openSettings(t, {}, features: features);
+    await t.tap(find.text('批处理模型'));
+    await t.pumpAndSettle();
+    expect(find.text('OpenAI'), findsOneWidget);
+    await t.enterText(find.byType(CupertinoTextField), 'fixture-batch');
+    await t.pump();
+    const id = 'gpt-4.1-mini-2025-04-14';
+    await http.runWithClient(
+      () async {
+        await t.tap(find.text('获取并选择模型'));
+        await t.pumpAndSettle();
+        expect(find.text('dall-e-3'), findsNothing);
+        expect(find.text('gpt-4o-2024-05-13'), findsNothing);
+        await t.tap(find.text(id));
+        await t.pumpAndSettle();
+      },
+      () => MockClient((r) async {
+        expect(r.url.toString(), 'https://api.openai.com/v1/models');
+        expect(r.headers['Authorization'], 'Bearer fixture-batch');
+        return http.Response(
+          jsonEncode({
+            'data': [
+              for (final m in [id, 'dall-e-3', 'gpt-4o-2024-05-13']) {'id': m},
+            ],
+          }),
+          200,
+        );
+      }),
+    );
+    await t.tap(find.text('保存模型配置'));
+    await t.pumpAndSettle();
+    expect(features['batch']['model'], id);
+    expect(features['memory']['model'], 'old');
+    expect(find.text('OpenAI · $id'), findsOneWidget);
+    await t.tap(find.text('批处理模型'));
+    await t.pumpAndSettle();
+    expect(find.text(id), findsOneWidget);
   });
   testWidgets('旧配置回填；新 Key 认证失败时保留草稿及原有保存值', (t) async {
     final stored = <String, dynamic>{
@@ -216,7 +262,7 @@ void main() {
     final features = <String, dynamic>{};
     await openSettings(t, legacy, features: features);
     for (final f in ModelFeature.values) {
-      expect(await readConfig(f), legacy);
+      expect(await readConfig(f), f == ModelFeature.batch ? isEmpty : legacy);
     }
     expect(features, isEmpty);
     await Future.wait([

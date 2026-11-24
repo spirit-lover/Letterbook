@@ -529,67 +529,312 @@ class OrganizePage extends StatefulWidget {
   State<OrganizePage> createState() => _OrganizeState();
 }
 
-class _OrganizeState extends State<OrganizePage> {
+class _OrganizeState extends State<OrganizePage> with WidgetsBindingObserver {
+  final _scroll = ScrollController();
   late Set<String> ids = widget.initial == null ? {} : {widget.initial!};
   bool busy = false;
   String progress = '';
   String q = '';
 
-  /// 每批成功后即落库，网络失败时保留已处理结果和剩余选择。
+  Timer? poll;
+  bool initialized = false, foreground = true, advancing = false;
+  String? issue;
+  late Journal journal;
+
+  /// 监听前后台切换；已被 OpenAI 受理的任务无需手机保持运行。
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
+  /// 只在打开页面时接回一次，后续数据库通知仅用于刷新真实进度。
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    journal = Shelf.of(context);
+    if (initialized) return;
+    initialized = true;
+    if (journal.organizeTask != null) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) advance();
+      });
+    }
+  }
+
+  /// 后台停止轮询，前台立即核对一次；原有本地进度和远端任务一直保留。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    foreground = state == AppLifecycleState.resumed;
+    poll?.cancel();
+    if (foreground &&
+        journal.organizeTask != null &&
+        ModalRoute.of(context)?.isCurrent == true) {
+      advance();
+    }
+  }
+
+  /// 释放页面定时器及控制器，远端任务可由下一次打开时接续。
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    poll?.cancel();
+    _scroll.dispose();
+    super.dispose();
+  }
+
+  /// 打开独立批处理配置；当前选择留在原页面。
+  Future<void> settings() async {
+    final config = await readConfig(ModelFeature.batch);
+    if (mounted) {
+      await push(
+        context,
+        _FeatureModelSettings(feature: ModelFeature.batch, initial: config),
+      );
+    }
+  }
+
+  /// 恢复已确认的任务。每次仅有一个查询或入账操作在进行。
+  Future<void> advance({
+    bool retry = false,
+    bool resubmit = false,
+    Doc? config,
+  }) async {
+    final job = journal.organizeTask;
+    if (advancing || job == null || !mounted) return;
+    if (job['phase'] == 'complete' || (job['phase'] == 'partial' && !retry)) {
+      return;
+    }
+    advancing = true;
+    poll?.cancel();
+    setState(() => issue = null);
+    var retryRead = false;
+    try {
+      final saved = config ?? await readConfig(ModelFeature.batch);
+      final runner = OrganizeTask(
+        journal,
+        BatchApi(ModelService({...saved, 'model': job['model']})),
+      );
+      if (retry) await runner.retry(job);
+      if (resubmit) await runner.resubmitUnconfirmed(job);
+      await runner.advance();
+    } catch (e) {
+      // 只自动重试已有任务的查询和下载；重发付费任务需核对受理结果。
+      retryRead =
+          (e is BatchConnectionError || e is BatchHttpError && e.retryable) &&
+          [
+            'remote',
+            'import',
+            'cleanup',
+            'creating',
+          ].contains(journal.organizeTask?['phase']);
+      if (mounted) {
+        setState(
+          () => issue = e is FormatException
+              ? e.message
+              : e is PlatformException
+              ? '无法读取批处理配置，请解锁后继续。'
+              : '整理未完成，请检查网络或本机存储后继续。',
+        );
+      }
+    } finally {
+      advancing = false;
+    }
+    if (!mounted) return;
+    setState(() {});
+    if (foreground &&
+        (retryRead ||
+            (issue == null && journal.organizeTask?['phase'] == 'remote'))) {
+      poll = Timer(const Duration(seconds: 30), advance);
+    }
+  }
+
+  /// 提交前固定原话及模型，按实际分组数选择即时请求或远端 Batch。
   Future<void> run(Journal j, List<Doc> messages) async {
     if (demo) throw const FormatException('浏览器演示只展示虚构档案。真机配置模型后可整理所选原话。');
-    if (busy) return;
+    if (busy || j.organizeTask != null) return;
     final who = widget.who;
     setState(() {
       busy = true;
-      progress = '正在读取模型配置…';
+      progress = '正在读取批处理模型…';
     });
     try {
-      final config = await readConfig(ModelFeature.memory),
-          service = ModelService(config);
-      if (str(config['key']).isEmpty) {
-        throw const FormatException('请先在「设置 → 记忆整理」配置模型。');
-      }
+      final config = await readConfig(ModelFeature.batch);
       if (!mounted) return;
       setState(() => busy = false);
-      if (!await confirm(
-        context,
-        '发送所选 ${messages.length} 条原话？',
-        '分批发送到 ${modelUri(config['base']).host} 的 ${config['model']}。内容包括勾选的原文、说话人、日期与分享标题。',
-        yes: '开始整理',
-      )) {
+      if (str(config['key']).isEmpty ||
+          !supportsBatchModel(str(config['model'])) ||
+          ModelProvider.fromBase(str(config['base'])) != ModelProvider.openai) {
+        if (await confirm(
+              context,
+              '请先配置批处理模型',
+              '在「设置 → AI 功能模型 → 批处理模型」选择 OpenAI 型号并保存。已选原话会为你保留。',
+              yes: '去配置',
+            ) &&
+            mounted) {
+          await settings();
+        }
         return;
       }
-      if (!mounted) return;
-      var completed = 0;
+      final groups = organizeGroups(messages), remote = groups.length > 1;
+      if (!await confirm(
+            context,
+            '发送所选 ${messages.length} 条原话？',
+            '将原文、说话人、日期与分享标题发送到 api.openai.com 的 ${config['model']}。'
+                '${remote ? '共 ${groups.length} 批，将上传批处理文件。受理后可以关闭 App，处理窗口为 24 小时。' : '本次一批即可处理，结果将即时保存。'}',
+            yes: '开始整理',
+          ) ||
+          !mounted) {
+        return;
+      }
       setState(() {
         busy = true;
-        progress = '正在整理 0 / ${messages.length} 条';
+        progress = '正在准备整理任务…';
       });
-      await for (final batch in service.extractBatches(messages)) {
-        // 只在本地事务成功后移除选择，中途失败仍可从剩余原话继续。
+      if (remote) {
+        await OrganizeTask.start(j, who, groups, str(config['model']));
+        if (mounted) await advance(config: config);
+        return;
+      }
+      var completed = 0;
+      setState(() => progress = '正在整理 0 / ${messages.length} 条');
+      await for (final batch in ModelService(config).extractBatches(messages)) {
         await j.archive(who, batch.messages, batch.facts);
         if (!mounted) return;
         completed += batch.messages.length;
         setState(() {
-          ids.removeAll(batch.messages.map((m) => m['id'] as String));
+          ids.removeAll(batch.messages.map((m) => m['id']));
           progress = '正在整理 $completed / ${messages.length} 条';
         });
       }
       if (mounted) {
         setState(() => busy = false);
         await notice(context, '整理完成', '有明确依据的事实已收录。有歧义的内容可在手帐首页确认。');
-        if (mounted) Navigator.pop(context);
+        if (mounted && Navigator.canPop(context)) Navigator.pop(context);
       }
     } finally {
       if (mounted) setState(() => busy = false);
     }
   }
 
+  /// 任务期间替换整页并禁止手势返回；只在可恢复的错误或终态开放操作。
+  Widget statusPage(BuildContext c, Doc? job) {
+    final phase = job?['phase'];
+    final complete = phase == 'complete', partial = phase == 'partial';
+    final locked = advancing || (issue == null && !complete && !partial);
+    final saved = job?['saved'] ?? 0, total = job?['total'] ?? 0;
+    final label =
+        issue ??
+        switch (phase) {
+          'upload' => '正在上传 $total 条原话',
+          'ready' || 'creating' => '正在确认 OpenAI 是否受理',
+          'remote' => 'OpenAI 已受理，可关闭 App',
+          'import' => '正在保存整理结果',
+          'cleanup' => '正在清理远端文件',
+          'complete' => '整理完成',
+          'partial' => '部分原话尚未整理。${job?['reason']}',
+          _ => progress,
+        };
+    return PopScope(
+      canPop: !locked,
+      child: CupertinoPageScaffold(
+        navigationBar: CupertinoNavigationBar(
+          automaticallyImplyLeading: !locked,
+          middle: const Text('整理到手帐'),
+        ),
+        child: SafeArea(
+          child: Center(
+            child: SingleChildScrollView(
+              padding: const EdgeInsets.all(24),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  if (locked) const CupertinoActivityIndicator(),
+                  const SizedBox(height: 12),
+                  txt(c, label, weight: FontWeight.bold),
+                  if (job != null) ...[
+                    txt(
+                      c,
+                      '${job['model']} · 已保存 $saved / $total 条',
+                      tone: muted,
+                    ),
+                    if (phase == 'remote' || phase == 'import')
+                      txt(
+                        c,
+                        '模型已处理 ${(job['prior'] ?? 0) + (job['processed'] ?? 0)} / ${job['count']} 批',
+                      ),
+                    if (!locked && issue != null) ...[
+                      act('继续核对并整理', () => advance()),
+                      if (phase == 'creating')
+                        act('重新提交', () async {
+                          if (await confirm(
+                                c,
+                                '重新提交未确认的任务？',
+                                '会再次查询 OpenAI。请确认此前未被受理，以免重复计费。',
+                                yes: '核对并提交',
+                              ) &&
+                              mounted) {
+                            await advance(resubmit: true);
+                          }
+                        }),
+                      act('批处理模型设置', () => guard(c, settings)),
+                    ],
+                    if (!locked && partial)
+                      primary(
+                        '只重试剩余 ${total - saved} 条',
+                        () => advance(retry: true),
+                      ),
+                    if (!locked &&
+                        (complete ||
+                            partial ||
+                            (issue != null &&
+                                (phase == 'ready' || phase == 'upload'))))
+                      act(
+                        complete ? '完成' : '结束本次整理',
+                        () => guard(c, () async {
+                          if (!complete &&
+                              !await confirm(
+                                c,
+                                '结束本次整理？',
+                                '已保存的记忆会保留，未完成的原话可重新选择。',
+                                yes: '结束',
+                              )) {
+                            return;
+                          }
+                          // 受理前主动结束时清理已经上传的输入文件。
+                          if (phase == 'ready') {
+                            final config = await readConfig(ModelFeature.batch);
+                            await BatchApi(
+                              ModelService(config),
+                            ).deleteFile(job['file']);
+                          }
+                          final groups = journal.organizeSources;
+                          for (final index
+                              in (job['done'] as List).cast<int>()) {
+                            ids.removeAll(groups[index]);
+                          }
+                          await journal.checkpoint(job, null);
+                          if (mounted) setState(() => issue = null);
+                          if (c.mounted && Navigator.canPop(c)) {
+                            Navigator.pop(c);
+                          }
+                        }),
+                      ),
+                  ],
+                ],
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
   /// 所有待发送原话在当前页可见，未选中的资料不会发送。
   @override
   Widget build(BuildContext c) {
     final j = Shelf.of(c);
+    if (busy || j.organizeTask != null) return statusPage(c, j.organizeTask);
     final all = ordered(
       j,
       widget.who,
@@ -612,44 +857,50 @@ class _OrganizeState extends State<OrganizePage> {
                 children: [
                   act(
                     '选中筛选结果',
-                    busy
-                        ? null
-                        : () => setState(
-                            () =>
-                                ids.addAll(shown.map((v) => v['id'] as String)),
-                          ),
+                    () => setState(
+                      () => ids.addAll(shown.map((v) => v['id'] as String)),
+                    ),
                   ),
                   const Spacer(),
-                  act('清空', busy ? null : () => setState(() => ids.clear())),
+                  act('清空', () => setState(() => ids.clear())),
                 ],
               ),
               Expanded(
-                child: ListView.builder(
-                  itemCount: shown.length,
-                  itemBuilder: (c, i) {
-                    final m = shown[i];
-                    return line(
+                child: CupertinoScrollbar(
+                  controller: _scroll,
+                  thumbVisibility: true,
+                  child: ScrollConfiguration(
+                    // 桌面默认滚动条会叠在这里，只保留与列表共用控制器的滚动条。
+                    behavior: ScrollConfiguration.of(
                       c,
-                      m['text'],
-                      '${m['speaker']} · ${m['platform']} · ${dateLabel(m['time'])}',
-                      end: Icon(
-                        ids.contains(m['id'])
-                            ? CupertinoIcons.check_mark_circled_solid
-                            : CupertinoIcons.circle,
-                      ),
-                      tap: busy
-                          ? null
-                          : () => setState(() {
-                              if (!ids.remove(m['id'])) ids.add(m['id']);
-                            }),
-                    );
-                  },
+                    ).copyWith(scrollbars: false),
+                    child: ListView.builder(
+                      controller: _scroll,
+                      padding: const EdgeInsets.only(right: 12),
+                      itemCount: shown.length,
+                      itemBuilder: (c, i) {
+                        final m = shown[i];
+                        return line(
+                          c,
+                          m['text'],
+                          '${m['speaker']} · ${m['platform']} · ${dateLabel(m['time'])}',
+                          end: Icon(
+                            ids.contains(m['id'])
+                                ? CupertinoIcons.check_mark_circled_solid
+                                : CupertinoIcons.circle,
+                          ),
+                          tap: () => setState(() {
+                            if (!ids.remove(m['id'])) ids.add(m['id']);
+                          }),
+                        );
+                      },
+                    ),
+                  ),
                 ),
               ),
               primary(
-                busy ? progress : '整理所选 ${ids.length} 条',
-                loading: busy,
-                busy || ids.isEmpty
+                '整理所选 ${ids.length} 条',
+                ids.isEmpty
                     ? null
                     : () => guard(
                         c,

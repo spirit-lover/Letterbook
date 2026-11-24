@@ -274,7 +274,7 @@ void main() {
   test('批量整理同时限制条数和字节，超长单条仍原样尝试', () async {
     final selected = [
       for (var i = 0; i < 20; i++) manualMessage('微信', her, '原话 $i'),
-      for (var i = 0; i < 3; i++) manualMessage('微信', her, '茶' * 1200),
+      for (var i = 0; i < 3; i++) manualMessage('微信', her, '茶' * 920),
       manualMessage('微信', her, '茶' * 3000),
     ];
     final requests = <List<dynamic>>[];
@@ -300,7 +300,7 @@ void main() {
     }, client: client);
 
     final batches = await service.extractBatches(selected).toList();
-    expect(requests.map((batch) => batch.length), [20, 2, 1, 1]);
+    expect(requests.map((batch) => batch.length), [10, 10, 2, 1, 1]);
     expect(
       requests.expand((batch) => batch.map((m) => m['text'])),
       selected.map((m) => m['text']),
@@ -326,25 +326,32 @@ void main() {
     );
     expect(j.get(who, 'message', comment['id'])?['reply'], card['id']);
   });
-  test('慢返回的回复保留最新输入及独立档案', () async {
+  test('按人物保留输入和备注，旧备份中的候选不会再次导出', () async {
     final j = await Journal.open(memory: true);
     await j.addPerson('甲');
     final a = j.current;
     await j.saveDraft(a, {'input': '第一句话'});
     await j.addPerson('乙');
     await j.saveDraft(a, {'input': '我后来改过的输入'});
-    await j.saveDraft(a, {
-      'generatedFor': '第一句话',
-      'options': [
-        {'label': '接话', 'text': '收到'},
-      ],
-    });
+    await j.saveDraft(a, {'notes': '希望轻松一点'});
     expect(j.get(a, 'draft', 'reply')?['input'], '我后来改过的输入');
     expect(j.get(j.current, 'draft', 'reply'), isNull);
     expect(j.rows(a, 'message'), isEmpty);
     final backup = j.backup();
-    await j.restore(backup);
+    final legacy = jsonDecode(backup);
+    final draft = legacy['records'].singleWhere(
+      (r) => r['kind'] == 'draft',
+    )['doc'];
+    draft['options'] = [
+      {'label': '接话', 'text': '收到'},
+    ];
+    draft['generatedFor'] = '第一句话';
+    await j.restore(jsonEncode(legacy));
     expect(j.backup(), backup);
+    draft.remove('notes');
+    await j.restore(jsonEncode(legacy));
+    expect(j.get(a, 'draft', 'reply')?['options'], isEmpty);
+    expect(j.get(a, 'draft', 'reply')?['input'], '我后来改过的输入');
   });
   test('同一事实合并两个来源，手动录入可直接入册', () async {
     final j = await Journal.open(memory: true);

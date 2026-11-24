@@ -14,9 +14,15 @@ const builtinPersonas = [
 /// 一条事务修改按档案、类型、稳定 ID 寻址。
 typedef Change = ({String scope, String kind, Doc doc});
 
-/// 打包一条修改，同一事务可跨人物元数据和本地记录。
-Change change(String scope, String kind, Doc doc) =>
-    (scope: scope, kind: kind, doc: doc);
+/// 统一入账、读库和恢复的记录格式，旧草稿中的候选不再进入内存或新备份。
+Change change(String scope, String kind, Doc doc) => (
+  scope: scope,
+  kind: kind,
+  // 保留 v1 备份要求的空列表，使旧版也能读取新草稿。
+  doc: kind == 'draft'
+      ? ({...doc, 'options': <Doc>[]}..remove('generatedFor'))
+      : doc,
+);
 
 /// SQLite 是真机持久层；交互演示和纯业务测试使用同一套事务逻辑的内存实例。
 class Journal extends ChangeNotifier {
@@ -124,16 +130,16 @@ class Journal extends ChangeNotifier {
     change('', 'setting', {'id': 'current', 'value': id}),
   ]);
 
-  /// 分字段合并草稿，返回较慢的候选结果不会覆盖用户刚刚修改的输入。
+  /// 分人物保存输入、人设和参考资料，候选回复仅由页面持有。
   Future<void> saveDraft(String who, Doc fields) => _serial(() async {
     if (get('', 'person', who) == null) return;
     final draft = {
       'id': 'reply',
       'input': '',
+      'notes': '',
       'persona': 'direct',
       'context': <String>[],
       'memories': <String>[],
-      'options': <Doc>[],
       ...?get(who, 'draft', 'reply'),
       ...fields,
     };
@@ -210,75 +216,121 @@ class Journal extends ChangeNotifier {
     return added;
   }
 
+  /// 批任务使用本机设置记录，在备份白名单之外；清空后释放原话映射。
+  Doc? get organizeTask {
+    final job = get('', 'setting', 'organize');
+    return job?['attempt'] == null ? null : job;
+  }
+
+  /// 原话映射只在提交时写一次，后续各批仅更新较小的进度记录。
+  List<List<String>> get organizeSources {
+    final data =
+        get('', 'setting', 'organizeSources')?['groups'] as List? ?? [];
+    return [for (final group in data) (group as List).cast<String>()];
+  }
+
+  /// 在同一事务中保存状态和必要的映射；拒绝用旧任务覆盖恢复后的档案。
+  Future<void> checkpoint(
+    Doc? previous,
+    Doc? next, {
+    List<List<String>>? sources,
+  }) => _serial(() async {
+    _checkTask(previous);
+    await _commit([
+      change('', 'setting', {'id': 'organize', ...?next}),
+      if (sources != null || next == null)
+        change('', 'setting', {
+          'id': 'organizeSources',
+          'groups': sources ?? [],
+        }),
+    ]);
+  });
+
+  /// 数据恢复或其他调用若已更换任务，这次迟到的结果就不能入账。
+  void _checkTask(Doc? expected) {
+    if (!identical(organizeTask, expected)) {
+      throw const FormatException('整理任务已更新，请重新打开查看。');
+    }
+  }
+
   /// 校验摘录逐字来自本次选中的原文。冲突和非本人陈述需要人为取舍。
-  Future<void> archive(String who, List<Doc> selected, List<Doc> proposals) =>
-      _serial(() async {
-        final allowed = {for (final m in selected) m['id']: m};
-        final memories = {for (final f in rows(who, 'memory')) f['id']: f};
-        final changes = <Change>[];
-        for (final p in proposals) {
-          final m = allowed[p['source']],
-              quote = str(p['quote']),
-              summary = str(p['summary']).trim(),
-              slot = str(p['slot']).trim();
-          if (m == null ||
-              quote.trim().isEmpty ||
-              !str(m['authored'] ?? m['text']).contains(quote) ||
-              summary.isEmpty ||
-              slot.isEmpty ||
-              !topics.take(5).contains(p['topic'])) {
-            continue;
-          }
-          if (get(who, 'message', m['id']) == null) continue;
-          // 标题和卡片描述是分享内容；个人喜好需要独立发言作为依据。
-          if (m['share'] == true) continue;
-          final same = memories.values
-              .where(
-                (f) =>
-                    f['speaker'] == m['speaker'] &&
-                    f['topic'] == p['topic'] &&
-                    f['slot'] == slot,
-              )
-              .toList();
-          // 锁定的源句不因模型改写标题、槽位或摘要而复活。
-          if (memories.values.any(
+  Future<void> archive(
+    String who,
+    List<Doc> selected,
+    List<Doc> proposals, {
+    Doc? task,
+    Doc? nextTask,
+  }) => _serial(() async {
+    if (task != null) _checkTask(task);
+    final allowed = {for (final m in selected) m['id']: m};
+    final memories = {for (final f in rows(who, 'memory')) f['id']: f};
+    final changes = <Change>[];
+    for (final p in proposals) {
+      final m = allowed[p['source']],
+          quote = str(p['quote']),
+          summary = str(p['summary']).trim(),
+          slot = str(p['slot']).trim();
+      if (m == null ||
+          quote.trim().isEmpty ||
+          !str(m['authored'] ?? m['text']).contains(quote) ||
+          summary.isEmpty ||
+          slot.isEmpty ||
+          !topics.take(5).contains(p['topic'])) {
+        continue;
+      }
+      if (get(who, 'message', m['id']) == null) continue;
+      // 标题和卡片描述是分享内容；个人喜好需要独立发言作为依据。
+      if (m['share'] == true) continue;
+      final same = memories.values
+          .where(
             (f) =>
-                f['locked'] == true && (f['sources'] as List).contains(m['id']),
-          )) {
-            continue;
-          }
-          // 同一条原话同一主题的措辞变化，不应制造新的矛盾或重复条目。
-          if (same.any((f) => (f['sources'] as List).contains(m['id']))) {
-            continue;
-          }
-          final matches = same.where((f) => f['summary'] == summary).toList();
-          final previous = matches.firstOrNull;
-          if (previous?['locked'] == true || previous?['status'] == 'ignored') {
-            continue;
-          }
-          final conflict = same.any(
-            (f) => f['summary'] != summary && f['status'] == 'saved',
-          );
-          final uncertain =
-              p['clear'] != true || p['subject'] != 'speaker' || conflict;
-          final f = <String, dynamic>{
-            'id': previous?['id'] ?? uid(),
-            'speaker': m['speaker'],
-            'topic': p['topic'],
-            'slot': slot,
-            'summary': summary,
-            'sources': {
-              ...?((previous?['sources'] as List?)?.cast<String>()),
-              m['id'] as String,
-            }.toList(),
-            'status': previous?['status'] ?? (uncertain ? 'pending' : 'saved'),
-            'locked': false,
-          };
-          memories[f['id']] = f;
-          changes.add(change(who, 'memory', f));
-        }
-        await _commit(changes);
-      });
+                f['speaker'] == m['speaker'] &&
+                f['topic'] == p['topic'] &&
+                f['slot'] == slot,
+          )
+          .toList();
+      // 锁定的源句不因模型改写标题、槽位或摘要而复活。
+      if (memories.values.any(
+        (f) => f['locked'] == true && (f['sources'] as List).contains(m['id']),
+      )) {
+        continue;
+      }
+      // 同一条原话同一主题的措辞变化，不应制造新的矛盾或重复条目。
+      if (same.any((f) => (f['sources'] as List).contains(m['id']))) {
+        continue;
+      }
+      final matches = same.where((f) => f['summary'] == summary).toList();
+      final previous = matches.firstOrNull;
+      if (previous?['locked'] == true || previous?['status'] == 'ignored') {
+        continue;
+      }
+      final conflict = same.any(
+        (f) => f['summary'] != summary && f['status'] == 'saved',
+      );
+      final uncertain =
+          p['clear'] != true || p['subject'] != 'speaker' || conflict;
+      final f = <String, dynamic>{
+        'id': previous?['id'] ?? uid(),
+        'speaker': m['speaker'],
+        'topic': p['topic'],
+        'slot': slot,
+        'summary': summary,
+        'sources': {
+          ...?((previous?['sources'] as List?)?.cast<String>()),
+          m['id'] as String,
+        }.toList(),
+        'status': previous?['status'] ?? (uncertain ? 'pending' : 'saved'),
+        'locked': false,
+      };
+      memories[f['id']] = f;
+      changes.add(change(who, 'memory', f));
+    }
+    // 成功标记与记忆原子提交；空结果同样推进进度。
+    if (nextTask != null) {
+      changes.add(change('', 'setting', {...nextTask, 'id': 'organize'}));
+    }
+    await _commit(changes);
+  });
 
   /// 明确选择某个值后，旧值仍能在详情里追溯。
   Future<void> review(String who, Doc f, String status, String summary) {
@@ -382,11 +434,8 @@ class Journal extends ChangeNotifier {
               ),
         'draft' =>
           d['input'] is String &&
+              (!d.containsKey('notes') || d['notes'] is String) &&
               d['persona'] is String &&
-              d['options'] is List &&
-              (d['options'] as List).every(
-                (v) => v is Map && v['label'] is String && v['text'] is String,
-              ) &&
               [
                 d['context'],
                 d['memories'],

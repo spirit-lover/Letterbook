@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/cupertino.dart';
+import 'package:flutter/gestures.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
@@ -211,6 +212,24 @@ void main() {
     gate.complete([_image, _image]);
     await t.pumpAndSettle();
     await tapText(t, '继续添加截图');
+    expect(find.text('识别 2 张截图'), findsOneWidget);
+    await t.tap(find.byType(Image).first);
+    await t.pumpAndSettle();
+    expect(find.text('第 1 张截图'), findsOneWidget);
+    final viewer = find.byType(InteractiveViewer);
+    await t.sendEventToBinding(
+      PointerScrollEvent(
+        position: t.getCenter(viewer),
+        scrollDelta: const Offset(0, -150),
+      ),
+    );
+    await t.pumpAndSettle();
+    final transform = t.widget<Transform>(
+      find.descendant(of: viewer, matching: find.byType(Transform)).first,
+    );
+    expect(transform.transform.getMaxScaleOnAxis(), greaterThan(1));
+    await t.pageBack();
+    await t.pumpAndSettle();
     expect(find.text('识别 2 张截图'), findsOneWidget);
     await tapText(t, '移除第 2 张');
     expect(find.text('识别 1 张截图'), findsOneWidget);

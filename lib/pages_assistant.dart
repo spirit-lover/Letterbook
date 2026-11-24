@@ -1,6 +1,9 @@
 part of 'app.dart';
 
-/// 每人的输入、选中资料、人设和候选回复组成独立草稿。
+// 确认、复制提示和人设选择是页内弹层，只有打开另一页才算离页。
+final _replyRoutes = RouteObserver<PageRoute<dynamic>>();
+
+/// 每人的输入和参考资料组成独立草稿，候选仅在连续停留本页时显示。
 class ReplyPage extends StatefulWidget {
   const ReplyPage(this.who, {super.key, this.source, this.standalone = false});
   final String who;
@@ -12,9 +15,13 @@ class ReplyPage extends StatefulWidget {
   State<ReplyPage> createState() => _ReplyState();
 }
 
-class _ReplyState extends State<ReplyPage> {
-  final input = TextEditingController();
+class _ReplyState extends State<ReplyPage>
+    with RouteAware, WidgetsBindingObserver {
+  final input = TextEditingController(), notes = TextEditingController();
+  final editInput = TextEditingController();
   final screenshots = <Uint8List>[];
+  http.Client? replyClient;
+  int? editing;
   bool pickingImages = false;
   String persona = 'direct', generatedFor = '';
   List<Doc> options = [];
@@ -22,56 +29,99 @@ class _ReplyState extends State<ReplyPage> {
   bool loaded = false, busy = false;
   late Journal j;
 
+  /// 应用切到后台或浏览器标签被隐藏时，也结束当前候选的展示。
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addObserver(this);
+  }
+
   /// 首次进入读回草稿；从原话进入时优先使用选中的原文。
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     j = Shelf.of(context);
-    if (loaded) {
-      final draft = j.get(widget.who, 'draft', 'reply');
-      options = List<Doc>.from(draft?['options'] ?? []);
-      generatedFor = str(draft?['generatedFor']);
-      return;
-    }
+    if (loaded) return;
     loaded = true;
+    final route = ModalRoute.of(context);
+    if (route is PageRoute<dynamic>) _replyRoutes.subscribe(this, route);
     final d = j.get(widget.who, 'draft', 'reply');
     persona = str(d?['persona']).isEmpty ? 'direct' : d!['persona'];
     input.text = str(widget.source?['text'] ?? d?['input']);
-    options = List<Doc>.from(d?['options'] ?? []);
-    generatedFor = str(d?['generatedFor']);
+    notes.text = str(d?['notes']);
     contextIds = Set<String>.from(d?['context'] ?? []);
     memoryIds = Set<String>.from(d?['memories'] ?? []);
     if (widget.source != null) {
       contextIds.clear();
-      options = [];
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) guard(context, () => persist(reset: true));
+        if (mounted) guard(context, persist);
       });
     }
   }
 
-  /// 页面切换时释放输入控制器。
+  /// 推入新页面时立即清除候选，即使稍后返回同一个页面实例。
+  @override
+  void didPushNext() => clearReplies();
+
+  /// 返回上一页时立即结束请求，不等待退出动画完成。
+  @override
+  void didPop() => clearReplies();
+
+  /// 短暂失焦（如弹出键盘）继续保留候选，真正隐藏页面后清除。
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.hidden ||
+        state == AppLifecycleState.paused) {
+      clearReplies();
+    }
+  }
+
+  /// 结束当前模型连接并移除生成和编辑中的候选，输入草稿仍可继续使用。
+  void clearReplies() {
+    if (replyClient == null && options.isEmpty) return;
+    replyClient?.close();
+    setState(() {
+      replyClient = null;
+      busy = false;
+      options = [];
+      generatedFor = '';
+      editing = null;
+      editInput.clear();
+    });
+  }
+
+  /// 切换页签或人物会卸载本页，同时释放模型连接和输入控制器。
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _replyRoutes.unsubscribe(this);
+    replyClient?.close();
+    replyClient = null;
     input.dispose();
+    notes.dispose();
+    editInput.dispose();
     super.dispose();
   }
 
-  /// 按编辑顺序保存到本地；生成失败不会清除输入或上次候选。
-  Future<void> persist({bool reset = false}) => j.saveDraft(widget.who, {
+  /// 输入和备注按人物保存，截图及候选均不写入草稿。
+  Future<void> persist() => j.saveDraft(widget.who, {
     'input': input.text,
+    'notes': notes.text,
     'persona': persona,
     'context': contextIds.toList(),
     'memories': memoryIds.toList(),
-    if (reset) 'options': <Doc>[],
-    if (reset) 'generatedFor': '',
   });
 
   /// 勾选范围来自当前人物，点完成后才应用改变。
   Future<void> selectContext() async {
     final result = await push<({Set<String> msgs, Set<String> facts})>(
       context,
-      ContextPage(widget.who, contextIds, memoryIds),
+      ContextPage(
+        widget.who,
+        contextIds,
+        memoryIds,
+        source: widget.source?['id'],
+      ),
     );
     if (result == null || !mounted) return;
     setState(() {
@@ -81,9 +131,10 @@ class _ReplyState extends State<ReplyPage> {
     await persist();
   }
 
-  /// 多次选择按顺序追加，取消不会替换或清空原有截图。
+  /// 打开系统选图器时结束本次候选，取消选择仍保留已添加的截图。
   Future<void> chooseScreenshots() async {
     if (pickingImages || busy) return;
+    clearReplies();
     setState(() => pickingImages = true);
     try {
       final added = await pickChatScreenshots();
@@ -95,15 +146,15 @@ class _ReplyState extends State<ReplyPage> {
     }
   }
 
-  /// 使用当前输入和勾选项生成候选。演示明确标明固定样例。
+  /// 按点击生成时的原话、备注及勾选项拟稿，离页关闭的连接不再更新界面。
   Future<void> generate(Doc p) async {
-    if (busy || pickingImages) return;
+    if (replyClient != null || pickingImages) return;
     final images = List<Uint8List>.of(screenshots);
     if (input.text.trim().isEmpty && images.isEmpty) {
       throw const FormatException('先写下她的消息，或选择聊天截图。');
     }
-    final who = widget.who;
     final prompt = input.text,
+        instructions = notes.text,
         ctx = ordered(
           j,
           widget.who,
@@ -112,10 +163,14 @@ class _ReplyState extends State<ReplyPage> {
             .rows(widget.who, 'memory')
             .where((f) => memoryIds.contains(f['id']) && f['status'] == 'saved')
             .toList();
-    setState(() => busy = true);
+    final client = http.Client();
+    setState(() {
+      replyClient = client;
+      busy = true;
+    });
     try {
       await persist();
-      if (!mounted) return;
+      if (replyClient != client) return;
       final List<Doc> result;
       if (demo) {
         result = [
@@ -132,66 +187,91 @@ class _ReplyState extends State<ReplyPage> {
         ];
       } else {
         final config = await readConfig(ModelFeature.reply);
+        if (replyClient != client) return;
         if (str(config['key']).isEmpty) {
           throw const FormatException('请先在「设置 → 回复助手」配置模型。');
         }
         if (images.isNotEmpty) {
           if (!mounted) return;
           setState(() => busy = false);
-          if (!mounted ||
-              !await confirm(
-                context,
-                '发送 ${images.length} 张截图并拟回复？',
-                '按顺序选中的完整截图、文字及参考内容将发给 ${modelUri(config['base']).host} 的 ${config['model']}。',
-                yes: '生成回复',
-              )) {
+          if (!await confirm(
+            context,
+            '发送 ${images.length} 张截图并拟回复？',
+            '所选截图、原话、备注、人设及参考资料将发给 ${modelUri(config['base']).host} 的 ${config['model']}。',
+            yes: '生成回复',
+          )) {
             return;
           }
         }
-        if (!mounted) return;
+        if (replyClient != client) return;
         setState(() => busy = true);
-        result = await ModelService(
-          config,
-        ).replies(p, prompt, ctx, facts, screenshots: images);
+        result = await ModelService(config, client: client).replies(
+          p,
+          prompt,
+          ctx,
+          facts,
+          screenshots: images,
+          notes: instructions,
+        );
       }
-      // 即使用户切回原话或另一人物，也把结果存入发起请求的手帐。
-      await j.saveDraft(who, {
-        'options': result,
-        'generatedFor': [
+      // 关闭连接与响应到达可能同时发生，只展示仍属于本页的响应。
+      if (replyClient != client) return;
+      setState(() {
+        options = result;
+        editing = null;
+        editInput.clear();
+        generatedFor = [
           p['name'],
           if (images.isNotEmpty) '${images.length} 张聊天截图',
           if (prompt.isNotEmpty) prompt,
-        ].join(' · '),
+        ].join(' · ');
       });
+    } catch (_) {
+      // 已离页的连接可能以取消异常结束；仍在本页的错误交给统一提示。
+      if (replyClient == client) rethrow;
     } finally {
-      if (mounted) setState(() => busy = false);
+      if (replyClient == client) {
+        client.close();
+        setState(() {
+          replyClient = null;
+          busy = false;
+        });
+      }
     }
   }
 
-  /// 手动编辑一个候选，复制只写剪贴板。
-  Future<void> edit(int index) async {
-    final value = await push<String>(
-      context,
-      TextEditor('编辑候选回复', options[index]['text']),
-    );
-    if (value == null || !mounted) return;
-    final edited = [...options];
-    edited[index] = {...edited[index], 'text': value};
-    await j.saveDraft(widget.who, {'options': edited});
+  /// 就地编辑候选，打开编辑框仍属于同一回复页面。
+  void edit(int index) => setState(() {
+    editing = index;
+    editInput.text = options[index]['text'];
+  });
+
+  /// 确认后只替换页面上的候选文本，取消时保留生成的原文。
+  void finishEdit({required bool save}) {
+    if (save && editInput.text.trim().isEmpty) return;
+    setState(() {
+      if (save) options[editing!]['text'] = editInput.text;
+      editing = null;
+      editInput.clear();
+    });
   }
 
-  /// 输入、人设和启用的材料置于生成按钮之前。
+  /// 将对方原话与给 AI 的要求分开输入，同页可编辑和复制候选。
   @override
   Widget build(BuildContext c) {
     final profiles = j.rows('', 'persona'),
         p = j.get('', 'persona', persona) ?? profiles.first;
+    final name = str(j.get('', 'person', widget.who)?['name']);
+    final selectedMessages = [
+      for (final id in contextIds) ?j.get(widget.who, 'message', id),
+    ]..sort((a, b) => str(a['time']).compareTo(str(b['time'])));
     final sections = <Widget>[
       if (!widget.standalone) txt(c, '回复助手', size: 32, weight: FontWeight.bold),
       heading(c, '她的消息'),
       field(
         c,
         input,
-        screenshots.isEmpty ? '粘贴她的消息，或在下方选截图' : '可补充想回复的重点',
+        screenshots.isEmpty ? '粘贴她的消息，或在下方选截图' : '可补充截图之外的原话',
         lines: 3,
         onChange: (_) => guard(c, persist),
       ),
@@ -212,6 +292,14 @@ class _ReplyState extends State<ReplyPage> {
         busy || pickingImages ? null : () => guard(c, chooseScreenshots),
         icon: CupertinoIcons.photo,
         loading: pickingImages,
+      ),
+      heading(c, '给 AI 的备注（选填）'),
+      field(
+        c,
+        notes,
+        '可补充背景、希望的语气，或提醒 AI 避开哪些话题',
+        lines: 2,
+        onChange: (_) => guard(c, persist),
       ),
       heading(
         c,
@@ -235,17 +323,9 @@ class _ReplyState extends State<ReplyPage> {
       ),
       heading(c, '本次参考', trailing: '选择', onTap: () => guard(c, selectContext)),
       if (contextIds.isEmpty && memoryIds.isEmpty)
-        txt(
-          c,
-          screenshots.isEmpty ? '只参考上面的消息和当前人设。' : '将参考聊天截图、文字补充和当前人设。',
-          size: 15,
-          tone: muted,
-        ),
-      for (final m
-          in j
-              .rows(widget.who, 'message')
-              .where((m) => contextIds.contains(m['id'])))
-        txt(c, '${m['speaker']} · ${m['text']}', size: 15),
+        txt(c, '可选择手帐里的原话和记忆，供这次回复参考。', size: 15, tone: muted),
+      for (final m in selectedMessages)
+        _chatBubble(c, name, m, showOrigin: true),
       for (final f
           in j
               .rows(widget.who, 'memory')
@@ -286,21 +366,29 @@ class _ReplyState extends State<ReplyPage> {
                   weight: FontWeight.w600,
                 ),
                 const SizedBox(height: 8),
-                txt(c, options[i]['text']),
+                if (editing == i)
+                  field(c, editInput, '编辑候选回复', lines: 2)
+                else
+                  txt(c, options[i]['text']),
                 Row(
                   mainAxisAlignment: MainAxisAlignment.end,
-                  children: [
-                    act('编辑', () => guard(c, () => edit(i))),
-                    act(
-                      '复制',
-                      () => guard(c, () async {
-                        await Clipboard.setData(
-                          ClipboardData(text: options[i]['text']),
-                        );
-                        if (c.mounted) await notice(c, '已复制');
-                      }),
-                    ),
-                  ],
+                  children: editing == i
+                      ? [
+                          act('取消', () => finishEdit(save: false)),
+                          act('保存', () => finishEdit(save: true)),
+                        ]
+                      : [
+                          act('编辑', () => edit(i)),
+                          act(
+                            '复制',
+                            () => guard(c, () async {
+                              await Clipboard.setData(
+                                ClipboardData(text: options[i]['text']),
+                              );
+                              if (c.mounted) await notice(c, '已复制');
+                            }),
+                          ),
+                        ],
                 ),
               ],
             ),
@@ -318,8 +406,9 @@ class _ReplyState extends State<ReplyPage> {
 
 /// 勾选上下文时可以按正文搜索，永远只列出当前手帐。
 class ContextPage extends StatefulWidget {
-  const ContextPage(this.who, this.msgs, this.facts, {super.key});
+  const ContextPage(this.who, this.msgs, this.facts, {this.source, super.key});
   final String who;
+  final String? source;
   final Set<String> msgs, facts;
 
   /// 取消选择不会覆盖原有草稿。
@@ -329,21 +418,123 @@ class ContextPage extends StatefulWidget {
 
 class _ContextState extends State<ContextPage> {
   late final msgs = {...widget.msgs}, facts = {...widget.facts};
+  late List<Doc> _history;
+  _ChatKey? _chat;
   bool showFacts = false;
   String q = '';
 
-  /// 懒加载可勾选项，选中状态同时用图标表达。
+  /// 会话记录只在档案更新时重新排序，勾选时保留列表位置。
+  @override
+  void didChangeDependencies() {
+    super.didChangeDependencies();
+    _history = ordered(Shelf.of(context), widget.who);
+  }
+
+  /// 同一个会话内按时间浏览，查询仍可匹配档案中的所有会话。
+  Widget _messageChoices(BuildContext c, Journal j) {
+    final name = str(j.get('', 'person', widget.who)?['name']);
+    final source = j.get(widget.who, 'message', widget.source ?? '');
+    final matches = <_ChatKey, List<Doc>>{};
+    final labels = <_ChatKey, String>{};
+    final counts = <String, int>{};
+    _ChatKey? latest;
+    for (final m in _history) {
+      final key = _chatKey(m);
+      labels.putIfAbsent(key, () {
+        final (platform, chat) = key;
+        if (chat == 'manual') return '$platform · 本地手记';
+        final index = counts.update(platform, (n) => n + 1, ifAbsent: () => 1);
+        return '$platform · 导入会话 $index';
+      });
+      if (!str(m['text']).contains(q) && !str(m['title']).contains(q)) continue;
+      (matches[key] ??= []).add(m);
+      latest = key;
+    }
+    if (latest == null) {
+      return Center(child: txt(c, '没有匹配的原话。', tone: muted));
+    }
+    final preferred = _chat ?? (source == null ? null : _chatKey(source));
+    final active = matches.containsKey(preferred) ? preferred! : latest;
+    final list = matches[active]!;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Wrap(
+          alignment: WrapAlignment.spaceBetween,
+          crossAxisAlignment: WrapCrossAlignment.center,
+          spacing: 8,
+          children: [
+            if (matches.length == 1)
+              Padding(
+                padding: const EdgeInsets.symmetric(vertical: 12),
+                child: txt(c, labels[active]!, size: 14, tone: muted),
+              )
+            else
+              act(labels[active]!, () async {
+                final keys = matches.keys.toList();
+                final id = await choose(c, '切换会话', {
+                  for (var i = 0; i < keys.length; i++) '$i': labels[keys[i]]!,
+                });
+                if (id != null && mounted) {
+                  setState(() => _chat = keys[int.parse(id)]);
+                }
+              }, icon: CupertinoIcons.chevron_down),
+            if (msgs.isNotEmpty)
+              txt(c, '已选 ${msgs.length} 条', size: 14, tone: muted),
+          ],
+        ),
+        Expanded(
+          child: _ChatHistory(
+            key: ValueKey((active, q)),
+            messages: list,
+            startAt: list.indexWhere((m) => m['id'] == widget.source),
+            itemBuilder: (c, m) => _chatBubble(
+              c,
+              name,
+              m,
+              current: m['id'] == widget.source,
+              checked: msgs.contains(m['id']),
+              onTap: () => setState(() {
+                if (!msgs.remove(m['id'])) msgs.add(m['id']);
+              }),
+            ),
+          ),
+        ),
+      ],
+    );
+  }
+
+  /// 记忆仍按摘要勾选，只有原话使用对话时间线。
+  Widget _memoryChoices(BuildContext c, Journal j) {
+    final list = j
+        .rows(widget.who, 'memory')
+        .where((v) => v['status'] == 'saved' && str(v['summary']).contains(q))
+        .toList();
+    return ListView.builder(
+      itemCount: list.length,
+      itemBuilder: (c, i) {
+        final d = list[i];
+        return line(
+          c,
+          str(d['summary']),
+          '${d['speaker']} · ${d['topic']}',
+          end: Icon(
+            facts.contains(d['id'])
+                ? CupertinoIcons.check_mark_circled_solid
+                : CupertinoIcons.circle,
+          ),
+          tap: () => setState(() {
+            if (!facts.remove(d['id'])) facts.add(d['id']);
+          }),
+        );
+      },
+    );
+  }
+
+  /// 点完成才交付已选的原话和记忆，切换会话不会丢失选择。
   @override
   Widget build(BuildContext c) {
-    final j = Shelf.of(c), selected = showFacts ? facts : msgs;
-    final list =
-        (showFacts
-                ? j
-                      .rows(widget.who, 'memory')
-                      .where((v) => v['status'] == 'saved')
-                : ordered(j, widget.who).reversed)
-            .where((v) => str(v[showFacts ? 'summary' : 'text']).contains(q))
-            .toList();
+    final j = Shelf.of(c);
     return CupertinoPageScaffold(
       navigationBar: CupertinoNavigationBar(
         middle: const Text('本次参考'),
@@ -360,27 +551,12 @@ class _ContextState extends State<ContextPage> {
                 onValueChanged: (v) => setState(() => showFacts = v ?? false),
               ),
               const SizedBox(height: 10),
-              CupertinoSearchTextField(onChanged: (v) => setState(() => q = v)),
+              CupertinoSearchTextField(
+                placeholder: showFacts ? '搜索记忆' : '搜索原话或分享标题',
+                onChanged: (v) => setState(() => q = v),
+              ),
               Expanded(
-                child: ListView.builder(
-                  itemCount: list.length,
-                  itemBuilder: (c, i) {
-                    final d = list[i];
-                    return line(
-                      c,
-                      str(d[showFacts ? 'summary' : 'text']),
-                      '${d['speaker']} · ${d[showFacts ? 'topic' : 'platform']}',
-                      end: Icon(
-                        selected.contains(d['id'])
-                            ? CupertinoIcons.check_mark_circled_solid
-                            : CupertinoIcons.circle,
-                      ),
-                      tap: () => setState(() {
-                        if (!selected.remove(d['id'])) selected.add(d['id']);
-                      }),
-                    );
-                  },
-                ),
+                child: showFacts ? _memoryChoices(c, j) : _messageChoices(c, j),
               ),
             ],
           ),
@@ -495,7 +671,9 @@ class _ModelCatalog extends StatefulWidget {
     required this.base,
     required this.apiKey,
     required this.selected,
+    this.batch = false,
   });
+  final bool batch;
   final String base, apiKey, selected;
 
   /// 页内的查询和筛选只服务于这次选择。
@@ -508,7 +686,7 @@ class _ModelCatalogState extends State<_ModelCatalog> {
   late final catalog = ModelService({
     'base': widget.base,
     'key': widget.apiKey,
-  }, client: client).availableModels();
+  }, client: client).availableModels(batch: widget.batch);
   String query = '';
 
   /// 返回上一级时关闭尚未结束的目录请求。
@@ -542,7 +720,14 @@ class _ModelCatalogState extends State<_ModelCatalog> {
             }
             final all = s.data!;
             if (all.isEmpty) {
-              return Center(child: txt(c, '当前账号的目录中，没有可确认同时支持文字对话和识图的通用模型。'));
+              return Center(
+                child: txt(
+                  c,
+                  widget.batch
+                      ? '当前账号没有可用于文字整理的批处理模型。'
+                      : '当前账号的目录中，没有可确认同时支持文字对话和识图的通用模型。',
+                ),
+              );
             }
             final matches = all
                 .where((id) => id.toLowerCase().contains(query))
@@ -558,7 +743,9 @@ class _ModelCatalogState extends State<_ModelCatalog> {
                 const SizedBox(height: 12),
                 txt(
                   c,
-                  '共 ${all.length} 个通用多模态模型，支持文字对话和识图。',
+                  widget.batch
+                      ? '共 ${all.length} 个可用于整理的批处理模型。'
+                      : '共 ${all.length} 个通用多模态模型，支持文字对话和识图。',
                   tone: muted,
                   size: 13,
                 ),
@@ -587,7 +774,7 @@ class _ModelCatalogState extends State<_ModelCatalog> {
   );
 }
 
-/// 设置总览同时展示三项功能的有效模型，模型密钥只出现在对应的编辑表单。
+/// 设置总览展示各功能的有效模型，模型密钥只出现在对应的编辑表单。
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
 
@@ -729,7 +916,7 @@ class _SettingsState extends State<SettingsPage> {
   }
 }
 
-/// 编辑单个功能的厂家、模型及密钥，三项功能复用同一个多模态目录。
+/// 编辑单个功能的模型和密钥，批处理使用官方 OpenAI 目录。
 class _FeatureModelSettings extends StatefulWidget {
   const _FeatureModelSettings({required this.feature, required this.initial});
   final ModelFeature feature;
@@ -742,7 +929,11 @@ class _FeatureModelSettings extends StatefulWidget {
 
 class _FeatureModelSettingsState extends State<_FeatureModelSettings> {
   bool saving = false;
-  late final base = TextEditingController(text: str(widget.initial['base']));
+  late final base = TextEditingController(
+    text: widget.feature == ModelFeature.batch
+        ? ModelProvider.openai.base
+        : str(widget.initial['base']),
+  );
   late final keyInput = TextEditingController(text: str(widget.initial['key']));
   late String model = str(widget.initial['model']);
   late ModelProvider? provider = ModelProvider.fromBase(base.text);
@@ -767,7 +958,12 @@ class _FeatureModelSettingsState extends State<_FeatureModelSettings> {
     modelUri(base.text);
     final value = await push<String>(
       context,
-      _ModelCatalog(base: base.text, apiKey: keyInput.text, selected: model),
+      _ModelCatalog(
+        base: base.text,
+        apiKey: keyInput.text,
+        selected: model,
+        batch: widget.feature == ModelFeature.batch,
+      ),
     );
     if (mounted && value != null) setState(() => model = value);
   }
@@ -784,65 +980,80 @@ class _FeatureModelSettingsState extends State<_FeatureModelSettings> {
   @override
   Widget build(BuildContext c) {
     final selected = provider;
-    return sheet(c, '${widget.feature.label}模型', [
-      if (kIsWeb)
-        txt(c, '获取模型会向所选厂家验证 Key。配置仅保存在当前标签页，回复仍为演示。', size: 14, tone: muted),
-      line(c, '模型厂家', selected?.label ?? '请选择厂家', tap: pickProvider),
-      if (selected == ModelProvider.custom) ...[
-        heading(c, '兼容接口地址'),
-        field(
+    return sheet(
+      c,
+      widget.feature == ModelFeature.batch
+          ? '批处理模型'
+          : '${widget.feature.label}模型',
+      [
+        if (widget.feature == ModelFeature.memory)
+          txt(c, '「整理到手帐」使用「批处理模型」中保存的型号。', size: 14, tone: muted),
+        if (widget.feature == ModelFeature.batch)
+          txt(c, '用于整理到手帐。少量原话即时整理，多批原话由 OpenAI 在后台处理。', size: 14, tone: muted),
+        if (kIsWeb)
+          txt(c, '获取模型会向所选厂家验证 Key。配置仅保存在当前标签页，回复仍为演示。', size: 14, tone: muted),
+        line(
           c,
-          base,
-          'HTTPS 基础地址',
-          onChange: (_) {
-            // 地址改变后不得沿用旧域名的凭据和可见模型。
-            setState(() {
-              keyInput.clear();
-              model = '';
-            });
-          },
+          '模型厂家',
+          selected?.label ?? '请选择厂家',
+          tap: widget.feature == ModelFeature.batch ? null : pickProvider,
         ),
-      ],
-      if (selected != null && base.text.trim().isNotEmpty) ...[
-        heading(c, 'API Key'),
-        field(
-          c,
-          keyInput,
-          '输入此厂家的 API Key',
-          secret: true,
-          onChange: (_) => setState(() => model = ''),
-        ),
-        if (keyInput.text.trim().isNotEmpty)
-          line(
+        if (selected == ModelProvider.custom) ...[
+          heading(c, '兼容接口地址'),
+          field(
             c,
-            '获取并选择模型',
-            model.isEmpty ? '查询此 Key 可见的模型' : model,
-            tap: () => guard(c, pickModel),
+            base,
+            'HTTPS 基础地址',
+            onChange: (_) {
+              // 地址改变后不得沿用旧域名的凭据和可见模型。
+              setState(() {
+                keyInput.clear();
+                model = '';
+              });
+            },
           ),
-        act(
-          saving ? '正在保存…' : '保存模型配置',
-          saving || model.isEmpty || keyInput.text.trim().isEmpty
-              ? null
-              : () => guard(c, () async {
-                  if (saving) return;
-                  setState(() => saving = true);
-                  try {
-                    await writeConfig(
-                      widget.feature,
-                      base.text,
-                      model,
-                      keyInput.text,
-                    );
-                    if (c.mounted && ModalRoute.of(c)?.isCurrent == true) {
-                      Navigator.pop(c, true);
+        ],
+        if (selected != null && base.text.trim().isNotEmpty) ...[
+          heading(c, 'API Key'),
+          field(
+            c,
+            keyInput,
+            '输入此厂家的 API Key',
+            secret: true,
+            onChange: (_) => setState(() => model = ''),
+          ),
+          if (keyInput.text.trim().isNotEmpty)
+            line(
+              c,
+              '获取并选择模型',
+              model.isEmpty ? '查询此 Key 可见的模型' : model,
+              tap: () => guard(c, pickModel),
+            ),
+          act(
+            saving ? '正在保存…' : '保存模型配置',
+            saving || model.isEmpty || keyInput.text.trim().isEmpty
+                ? null
+                : () => guard(c, () async {
+                    if (saving) return;
+                    setState(() => saving = true);
+                    try {
+                      await writeConfig(
+                        widget.feature,
+                        base.text,
+                        model,
+                        keyInput.text,
+                      );
+                      if (c.mounted && ModalRoute.of(c)?.isCurrent == true) {
+                        Navigator.pop(c, true);
+                      }
+                    } finally {
+                      if (mounted) setState(() => saving = false);
                     }
-                  } finally {
-                    if (mounted) setState(() => saving = false);
-                  }
-                }),
-          loading: saving,
-        ),
+                  }),
+            loading: saving,
+          ),
+        ],
       ],
-    ]);
+    );
   }
 }

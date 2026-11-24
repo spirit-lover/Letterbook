@@ -1,3 +1,5 @@
+import 'dart:ui' as ui;
+
 import 'package:flutter/cupertino.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:letterbook/app.dart';
@@ -6,6 +8,65 @@ import 'package:letterbook/journal.dart';
 
 /// 通过用户能点到的入口验证四条主路径。
 void main() {
+  testWidgets('点分享封面预览原图，返回后点文字仍进入聊天历史', (t) async {
+    const url = 'https://fixture.invalid/cover.jpg';
+    final j = await Journal.open(memory: true);
+    await j.addPerson('禾');
+    final message = manualMessage('抖音', her, '去露营吧', title: '营地')
+      ..['cover'] = url;
+    await j.importMessages(j.current, [message]);
+    // 预置图片缓存，验证生产用的 HTTPS 封面入口而无需访问远端。
+    final recorder = ui.PictureRecorder();
+    ui.Canvas(recorder);
+    final picture = recorder.endRecording();
+    final image = picture.toImageSync(2, 2);
+    picture.dispose();
+    const provider = NetworkImage(url);
+    PaintingBinding.instance.imageCache.putIfAbsent(
+      provider,
+      () => OneFrameImageStreamCompleter(Future.value(ImageInfo(image: image))),
+    );
+    addTearDown(provider.evict);
+    await t.pumpWidget(LetterApp(j));
+    await t.tap(find.text('原话'));
+    await t.pumpAndSettle();
+    await t.tap(find.byType(Image));
+    await t.pumpAndSettle();
+    expect(find.text('分享封面'), findsOneWidget);
+    expect(t.widget<Image>(find.byType(Image)).image, provider);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    await t.tap(find.text('去露营吧'));
+    await t.pumpAndSettle();
+    expect(find.byType(QuotePage), findsOneWidget);
+  });
+
+  testWidgets('整理列表使用同一控制器显示右侧常驻滚动条', (t) async {
+    final j = await Journal.open(memory: true);
+    await j.addPerson('阿禾');
+    final who = j.current;
+    await j.importMessages(who, [
+      for (var i = 0; i < 40; i++) manualMessage('微信', her, '原话 $i'),
+    ]);
+    await t.pumpWidget(
+      Shelf(
+        journal: j,
+        child: CupertinoApp(home: OrganizePage(who)),
+      ),
+    );
+    final bar = find.byType(CupertinoScrollbar);
+    final list = find.byType(ListView);
+    expect(bar, findsOneWidget);
+    final scrollbar = t.widget<CupertinoScrollbar>(bar);
+    final controller = t.widget<ListView>(list).controller!;
+    expect(scrollbar.thumbVisibility, isTrue);
+    expect(scrollbar.controller, same(controller));
+    await t.drag(list, const Offset(0, -250));
+    await t.pumpAndSettle();
+    expect(controller.offset, greaterThan(0));
+    expect(t.takeException(), isNull);
+  });
+
   testWidgets('新建手帐后从截图开始录入', (t) async {
     final j = await Journal.open(memory: true);
     await t.pumpWidget(LetterApp(j));
@@ -43,12 +104,16 @@ void main() {
     await t.pumpAndSettle();
     await t.tap(find.text('等天气凉一点，我们也去这里露营吧。'));
     await t.pumpAndSettle();
+    final conversation = t.state(find.byType(QuotePage));
     expect(find.text('关联的分享与留言'), findsOneWidget);
-    await t.tap(find.text('这个营地有小溪。').first);
+    await t.tap(find.text('关联的分享与留言'));
     await t.pumpAndSettle();
+    await t.tap(find.text('这个营地有小溪。').last);
+    await t.pumpAndSettle();
+    expect(t.state(find.byType(QuotePage)), same(conversation));
     expect(find.text('溪边的周末露营地'), findsOneWidget);
   });
-  testWidgets('聊天上下文左右分列，按时间显示并可切换当前消息', (t) async {
+  testWidgets('聊天历史从当前原话向两侧滚动，选中气泡保持在同一页', (t) async {
     await t.binding.setSurfaceSize(const Size(375, 812));
     addTearDown(() => t.binding.setSurfaceSize(null));
     final j = await Journal.open(memory: true);
@@ -73,9 +138,23 @@ void main() {
       time: '2025-01-02T15:00:00',
     );
     await j.importMessages(who, [
+      for (var i = 0; i < 45; i++)
+        manualMessage(
+          '微信',
+          her,
+          '旧记录 $i',
+          time: DateTime(2025, 1, 1, 10, i).toIso8601String(),
+        ),
       after,
       current,
       before,
+      for (var i = 0; i < 45; i++)
+        manualMessage(
+          '微信',
+          me,
+          '新记录 $i',
+          time: DateTime(2025, 1, 2, 17, i).toIso8601String(),
+        ),
       {
         ...before,
         'id': 'another-chat',
@@ -102,9 +181,25 @@ void main() {
     expect(find.text('另一平台消息'), findsNothing);
     expect(t.getCenter(find.text('当前消息')).dx, greaterThan(375 / 2));
 
+    final conversation = t.state(find.byType(QuotePage));
+    final scroll = find.byType(Scrollable);
+    final position = t.state<ScrollableState>(scroll).position;
+    final initial = position.pixels;
     await t.tap(find.text(after['text']));
     await t.pumpAndSettle();
+    expect(t.state(find.byType(QuotePage)), same(conversation));
+    expect(position.pixels, initial);
     expect(t.getCenter(find.text('当前消息')).dx, lessThan(375 / 2));
+    await t.scrollUntilVisible(find.text('旧记录 0'), -400, scrollable: scroll);
+    await t.pumpAndSettle();
+    expect(find.text('旧记录 0').hitTestable(), findsOneWidget);
+    await t.tap(find.text('定位当前'));
+    await t.pumpAndSettle();
+    expect(find.text(after['text']).hitTestable(), findsOneWidget);
+    await t.scrollUntilVisible(find.text('新记录 44'), 400, scrollable: scroll);
+    await t.pumpAndSettle();
+    expect(find.text('新记录 44').hitTestable(), findsOneWidget);
+    expect(find.text('另一平台消息'), findsNothing);
     expect(t.takeException(), isNull);
   });
 
@@ -142,14 +237,84 @@ void main() {
     expect(t.takeException(), isNull);
   });
 
+  testWidgets('回复参考以会话气泡勾选，切会话和搜索保留已选原话', (t) async {
+    await t.binding.setSurfaceSize(const Size(375, 812));
+    addTearDown(() => t.binding.setSurfaceSize(null));
+    final j = await Journal.open(memory: true);
+    await j.addPerson('阿禾');
+    final who = j.current;
+    final left = manualMessage(
+      '微信',
+      her,
+      '一起去书店？',
+      time: '2025-01-01T12:00:00',
+    );
+    final right = manualMessage(
+      '微信',
+      me,
+      '我下午有空。',
+      time: '2025-01-01T12:05:00',
+    );
+    final other = manualMessage(
+      '抖音',
+      her,
+      '这段剪辑不错。',
+      time: '2025-01-02T12:00:00',
+    );
+    final imported = {
+      ...left,
+      'id': 'imported-only',
+      'chat': 'imported',
+      'text': '另有一条取书信息',
+    };
+    await j.importMessages(who, [left, right, other, imported]);
+    await t.pumpWidget(
+      Shelf(
+        journal: j,
+        child: CupertinoApp(
+          home: ReplyPage(who, source: right, standalone: true),
+        ),
+      ),
+    );
+    await t.ensureVisible(find.text('选择'));
+    await t.tap(find.text('选择'));
+    await t.pumpAndSettle();
+    expect(t.getCenter(find.text(left['text'])).dx, lessThan(375 / 2));
+    expect(t.getCenter(find.text(right['text'])).dx, greaterThan(375 / 2));
+    expect(find.text(other['text']), findsNothing);
+    await t.tap(find.byIcon(CupertinoIcons.circle).first);
+    await t.pumpAndSettle();
+    await t.tap(find.text('微信 · 本地手记'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('抖音 · 本地手记'));
+    await t.pumpAndSettle();
+    await t.tap(find.text(other['text']));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(CupertinoSearchTextField), '取书');
+    await t.pumpAndSettle();
+    await t.tap(find.text(imported['text']));
+    await t.pumpAndSettle();
+    expect(find.text('已选 3 条'), findsOneWidget);
+    await t.tap(find.text('完成'));
+    await t.pumpAndSettle();
+    expect(j.get(who, 'draft', 'reply')?['context'], [
+      left['id'],
+      other['id'],
+      imported['id'],
+    ]);
+  });
+
   testWidgets('换人设保留消息，草稿不会写进聊天', (t) async {
+    await t.binding.setSurfaceSize(const Size(680, 1500));
+    addTearDown(() => t.binding.setSurfaceSize(null));
     final j = await Journal.open(memory: true);
     await seedDemo(j);
     final n = j.rows(j.current, 'message').length;
     await t.pumpWidget(LetterApp(j));
     await t.tap(find.text('回复'));
     await t.pumpAndSettle();
-    await t.enterText(find.byType(CupertinoTextField), '今天开了好久的会');
+    await t.enterText(find.byType(CupertinoTextField).first, '今天开了好久的会');
+    await t.enterText(find.byType(CupertinoTextField).last, '回复简短一点');
     await t.pumpAndSettle();
     await t.tap(find.text('自然直接'));
     await t.pumpAndSettle();
@@ -162,8 +327,35 @@ void main() {
       await t.ensureVisible(gen);
       await t.tap(gen);
       await t.pumpAndSettle();
-      expect(j.get(j.current, 'draft', 'reply')?['options'], hasLength(3));
+      expect(find.text('编辑'), findsNWidgets(3));
+      await t.tap(find.text('编辑').first);
+      await t.pumpAndSettle();
+      await t.enterText(find.byType(CupertinoTextField).last, '今晚早点休息');
+      await t.tap(find.text('保存'));
+      await t.pumpAndSettle();
+      expect(find.text('今晚早点休息'), findsOneWidget);
+      await t.tap(find.text('选择'));
+      await t.pumpAndSettle();
+      await t.tap(find.text('完成'));
+      await t.pumpAndSettle();
+      expect(find.text('编辑'), findsNothing);
+      await t.tap(gen);
+      await t.pumpAndSettle();
+      expect(find.text('编辑'), findsNWidgets(3));
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.inactive);
+      t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+      await t.pumpAndSettle();
+      expect(find.text('编辑'), findsNothing);
+      expect(j.get(j.current, 'draft', 'reply')?['options'], isEmpty);
     }
+    await t.tap(find.text('手帐'));
+    await t.pumpAndSettle();
+    await t.tap(find.text('回复'));
+    await t.pumpAndSettle();
+    expect(find.text('回复简短一点'), findsOneWidget);
+    expect(find.text('今天开了好久的会'), findsOneWidget);
     expect(j.rows(j.current, 'message'), hasLength(n));
   });
 }

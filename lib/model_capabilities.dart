@@ -116,3 +116,38 @@ bool _supportsMultimodalChat(ModelProvider? provider, Map entry, String id) {
   }
   return false;
 }
+
+/// 仅列出已确认支持 Batch、Chat Completions 与结构化输出的文本模型。
+/// /models 返回账号可见的完整 ID；日期快照沿用相应系列的能力。
+bool supportsBatchModel(String id) =>
+    id != 'gpt-4o-2024-05-13' &&
+    const {
+      'gpt-6.2-sol',
+      'gpt-6.2-astra',
+      'gpt-6.1-sol',
+      'gpt-6.1-terra',
+      'gpt-6-sol',
+      'gpt-6-astra',
+      'gpt-6-luna',
+      'gpt-5.6-sol',
+      'gpt-5.6-terra',
+      'gpt-5.6-luna',
+      'gpt-5.5',
+      'gpt-5.4',
+      'gpt-5.4-mini',
+      'gpt-5.4-nano',
+      'gpt-5.2',
+      'gpt-5.1',
+      'gpt-5',
+      'gpt-5-mini',
+      'gpt-5-nano',
+      'gpt-4.1',
+      'gpt-4.1-mini',
+      'gpt-4.1-nano',
+      'gpt-4o',
+      'gpt-4o-mini',
+      'o3',
+      'o3-mini',
+      'o4-mini',
+      'o1',
+    }.contains(id.replaceFirst(_datedSnapshot, ''));

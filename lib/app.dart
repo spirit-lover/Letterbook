@@ -6,7 +6,9 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'domain.dart';
 import 'journal.dart';
+import 'organize_task.dart';
 import 'services.dart';
+part 'chat_history.dart';
 part 'pages_library.dart';
 part 'pages_capture.dart';
 part 'pages_assistant.dart';
@@ -111,7 +113,29 @@ Widget primary(String label, VoidCallback? fn, {bool loading = false}) =>
       ),
     );
 
-/// 按发送顺序展示附件；缩略图按小尺寸解码，原 JPEG 用于模型请求。
+/// 打开原图并支持缩放和平移，长截图也能逐段阅读。
+Future<void> previewImage(BuildContext c, ImageProvider image, String title) =>
+    push<void>(
+      c,
+      CupertinoPageScaffold(
+        navigationBar: CupertinoNavigationBar(middle: Text(title)),
+        child: SafeArea(
+          child: SizedBox.expand(
+            child: InteractiveViewer(
+              maxScale: 8,
+              child: Image(
+                image: image,
+                fit: BoxFit.contain,
+                semanticLabel: title,
+                errorBuilder: (c, _, _) => Center(child: txt(c, '图片加载失败')),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+
+/// 缩略图按发送顺序和小尺寸解码，预览使用所选原图。
 Widget screenshotStrip(
   BuildContext c,
   List<Uint8List> images,
@@ -124,19 +148,24 @@ Widget screenshotStrip(
     separatorBuilder: (_, _) => const SizedBox(width: 8),
     itemBuilder: (c, i) => Column(
       children: [
-        ClipRRect(
-          borderRadius: BorderRadius.circular(7),
-          child: Image.memory(
-            images[i],
-            width: 85,
-            height: 78,
-            cacheWidth: 170,
-            fit: BoxFit.cover,
-            semanticLabel: '第 ${i + 1} 张截图',
-            errorBuilder: (_, _, _) => const SizedBox(
+        CupertinoButton(
+          padding: EdgeInsets.zero,
+          onPressed: () =>
+              previewImage(c, MemoryImage(images[i]), '第 ${i + 1} 张截图'),
+          child: ClipRRect(
+            borderRadius: BorderRadius.circular(7),
+            child: Image.memory(
+              images[i],
               width: 85,
               height: 78,
-              child: Icon(CupertinoIcons.photo),
+              cacheWidth: 170,
+              fit: BoxFit.cover,
+              semanticLabel: '预览第 ${i + 1} 张截图',
+              errorBuilder: (_, _, _) => const SizedBox(
+                width: 85,
+                height: 78,
+                child: Icon(CupertinoIcons.photo),
+              ),
             ),
           ),
         ),
@@ -406,6 +435,7 @@ class LetterApp extends StatelessWidget {
     journal: journal,
     child: CupertinoApp(
       title: '记得',
+      navigatorObservers: [_replyRoutes],
       debugShowCheckedModeBanner: false,
       theme: const CupertinoThemeData(
         primaryColor: rust,
