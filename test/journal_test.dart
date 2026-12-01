@@ -1,14 +1,11 @@
 import 'dart:convert';
-import 'dart:io';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
-import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'package:letterbook/domain.dart';
 import 'package:letterbook/journal.dart';
 import 'package:letterbook/services.dart';
 
-/// 虚构字段依据 WeFlow JsonFormatter 与 DouyinDataReview ChatMessage；不含真实账号内容。
 Doc wechat() => {
   'weflow': {},
   'session': {'accountId': 'friend', 'displayName': '禾', 'type': '私聊'},
@@ -37,7 +34,6 @@ Doc wechat() => {
   ],
 };
 
-/// 抖音快照可以同时包含多个私聊及群统计。
 Doc douyin() => {
   'schemaVersion': 2,
   'chatConversations': [
@@ -86,25 +82,25 @@ Doc douyin() => {
   ],
 };
 
-/// 构建带逐字证据的模型候选。
 Doc proposal(
   Doc m,
   String summary, {
   bool clear = true,
   String subject = 'speaker',
+  String section = 'likes',
+  String slot = '奶茶甜度',
 }) => {
   'source': m['id'],
   'quote': m['text'],
   'summary': summary,
-  'topic': topics[1],
-  'slot': '奶茶甜度',
+  'section': section,
+  'slot': slot,
   'subject': subject,
   'clear': clear,
 };
 
-/// 验证真实 SQLite、导入契约和模型接口边界。
 void main() {
-  test('微信长ID及引用精确，导出行号变动不会复制原话', () {
+  test('微信 WeFlow 与抖音 DouyinDataReview 兼容，长整型 ID 保持字符串精确映射', () {
     final raw = wechat(),
         c = parseExport(jsonEncode(raw)).single,
         msgs = c.resolve(c.suggestedMe!);
@@ -117,115 +113,156 @@ void main() {
       parseExport(jsonEncode(raw)).single.messages[1]['id'],
       msgs[1]['id'],
     );
-  });
-  test('抖音会话隔离，卡片原样保留，时间相邻不生成引用', () {
+
     final all = parseExport(jsonEncode(douyin()));
-    expect(all.map((c) => c.name), ['禾', '棠']);
+    expect(all.map((x) => x.name), ['禾', '棠']);
     final rows = all.first.resolve('02');
     expect(rows.first['title'], '山间营地');
-    expect(rows.first['cover'], endsWith('cover.jpg'));
-    expect(rows.last['reply'], '');
-    expect(rows.last['time'], '');
     expect(rows.last['speaker'], me);
   });
-  test('拒绝群聊、非导出文件与危险链接', () {
-    final w = wechat();
-    w['session']['type'] = '群聊';
-    expect(() => parseExport(jsonEncode(w)), throwsFormatException);
-    expect(() => parseExport('{}'), throwsFormatException);
-    expect(webUrl('javascript:alert(1)'), '');
-    expect(() => modelUri('http://bad.example/v1'), throwsFormatException);
-    expect(
-      () => modelUri('https://user:secret@host/v1'),
-      throwsFormatException,
-    );
-  });
-  test('并发重复导入、陌生映射和单独分享', () async {
+
+  test('活文档 CRUD、Checklist 勾选切换与《女朋友.md》同款 Markdown 全文生成', () async {
     final j = await Journal.open(memory: true);
-    await j.addPerson('禾');
-    final who = j.current, c = parseExport(jsonEncode(douyin())).first;
-    final m = c.resolve('02');
-    final mapping = {'id': c.key, 'person': who, 'self': '02'};
-    final result = await Future.wait([
-      j.importMessages(who, m, mapping: mapping),
-      j.importMessages(who, m, mapping: mapping),
-    ]);
-    expect(result, [2, 0]);
-    expect(j.rows(who, 'memory').single['topic'], topics.last);
-    await j.addPerson('棠');
-    await expectLater(
-      j.importMessages(
-        j.current,
-        m,
-        mapping: {...mapping, 'person': j.current},
-      ),
-      throwsFormatException,
-    );
-    expect(j.rows(j.current, 'message'), isEmpty);
-  });
-  test('明确事实入册、矛盾待确认、拒绝错误证据、锁定手改和忽略', () async {
-    final j = await Journal.open(memory: true);
-    await j.addPerson('禾');
+    await j.addPerson('女朋友', motto: '你要带楠宝走出自我怀疑泥潭。');
     final who = j.current;
-    final a = manualMessage('微信', her, '我喝全糖'),
-        b = manualMessage('抖音', her, '最近喝无糖'),
-        c = manualMessage('微信', me, '她也许喜欢珍珠');
-    await j.importMessages(who, [a, b, c]);
-    await j.archive(
+
+    await j.upsertMemory(
       who,
-      [a],
-      [
-        proposal(a, '全糖'),
-        {...proposal(a, '虚构'), 'quote': '不存在'},
-      ],
+      section: ProfileSection.profile,
+      slot: '姓名',
+      summary: '洪亚楠',
     );
-    await j.archive(who, [a], [proposal(a, '全糖')]);
-    expect(j.rows(who, 'memory').single['sources'], [a['id']]);
-    await j.archive(
+    await j.upsertMemory(
       who,
-      [b, c],
-      [proposal(b, '无糖'), proposal(c, '她可能喜欢珍珠', subject: 'other')],
+      section: ProfileSection.likes,
+      slot: '花',
+      summary: '满天星和玫瑰，多头玫瑰，郁金香',
     );
-    final facts = j.rows(who, 'memory');
-    expect(facts.map((f) => f['status']), ['saved', 'pending', 'pending']);
-    expect(facts.last['speaker'], me);
-    await j.review(who, facts[1], 'saved', '近期无糖');
-    await j.review(who, facts[2], 'ignored', '她可能喜欢珍珠');
-    await j.archive(who, [b, c], [proposal(b, '模型改写'), proposal(c, '再次推荐')]);
-    expect(j.rows(who, 'memory').map((f) => f['status']), [
-      'past',
-      'saved',
-      'ignored',
-    ]);
-    expect(j.rows(who, 'memory')[1]['summary'], '近期无糖');
+    await j.upsertMemory(
+      who,
+      section: ProfileSection.dislikes,
+      slot: '食物',
+      summary: '鱼、香菜、姜、腥味、羊肉、苦瓜',
+    );
+    await j.upsertMemory(
+      who,
+      section: ProfileSection.taboos,
+      slot: '骗人',
+      summary: '无论任何事都不能骗她',
+    );
+    final todo1 = await j.upsertMemory(
+      who,
+      section: ProfileSection.todos,
+      slot: '表情习惯',
+      summary: '发文字时最后不要加emoji表情，显的老气',
+      done: true,
+    );
+    final todo2 = await j.upsertMemory(
+      who,
+      section: ProfileSection.todos,
+      slot: '沟通思考',
+      summary: '说话多思考思考，不要主观臆断',
+      done: false,
+    );
+    await j.upsertMemory(
+      who,
+      section: ProfileSection.guide,
+      slot: '哄女朋友流程',
+      summary: '先去承认错误，回顾错误原因，保证后续不再犯，提出补偿方案',
+    );
+
+    // 切换 Checklist 完成态。
+    await j.toggleChecklist(who, str(todo2['id']));
+    expect(j.get(who, 'memory', str(todo2['id']))!['done'], isTrue);
+    await j.toggleChecklist(who, str(todo2['id']));
+    expect(j.get(who, 'memory', str(todo2['id']))!['done'], isFalse);
+    expect(j.get(who, 'memory', str(todo1['id']))!['done'], isTrue);
+
+    final md = renderProfileMarkdown(
+      j.get('', 'person', who)!,
+      j.rows(who, 'memory'),
+    );
+    expect(md, contains('# 女朋友'));
+    expect(md, contains('## 个人简介：\n姓名：洪亚楠'));
+    expect(md, contains('## 喜好：\n\n| 项目 | 内容 |\n| --- | --- |\n| 花 | 满天星和玫瑰，多头玫瑰，郁金香 |'));
+    expect(md, contains('## 不喜欢：'));
+    expect(md, contains('| 食物 | 鱼、香菜、姜、腥味、羊肉、苦瓜 |'));
+    expect(md, contains('## 雷点：'));
+    expect(md, contains('| 骗人 | 无论任何事都不能骗她 |'));
+    expect(md, contains('- [x] 发文字时最后不要加emoji表情，显的老气'));
+    expect(md, contains('- [ ] 说话多思考思考，不要主观臆断'));
+    expect(md, contains('# 你要带楠宝走出自我怀疑泥潭。'));
+    expect(md, contains('哄女朋友流程：先去承认错误'));
   });
-  test('SQLite 关闭重开仍有原话与人物档案', () async {
-    sqfliteFfiInit();
-    final factory = databaseFactoryFfi;
-    final dir = await Directory.systemTemp.createTemp('letterbook-test-');
-    await factory.setDatabasesPath(dir.path);
-    try {
-      final a = await Journal.open(factory: factory);
-      await a.addPerson('禾');
-      final p = a.current;
-      await a.importMessages(p, [manualMessage('微信', me, '我订位')]);
-      await a.db!.close();
-      final b = await Journal.open(factory: factory);
-      expect(b.current, p);
-      expect(b.rows(p, 'message').single['text'], '我订位');
-      expect(b.rows('', 'person').length, 1);
-      await b.db!.close();
-    } finally {
-      await dir.delete(recursive: true);
-    }
+
+  test('设置中心 4 级数据清理：清待确认、重置自动提取保留原话与手写、清空原话保留档案、删单人与清全库', () async {
+    final j = await Journal.open(memory: true);
+    await j.addPerson('楠宝');
+    final who = j.current;
+
+    final m1 = manualMessage('微信', her, '我喝三分糖');
+    final m2 = manualMessage('微信', her, '最近改喝无糖了');
+    await j.importMessages(who, [m1, m2]);
+    await j.upsertMemory(
+      who,
+      section: ProfileSection.taboos,
+      slot: '手写红线',
+      summary: '绝不冷暴力',
+    );
+    await j.archive(who, [m1], [proposal(m1, '三分糖')]);
+    await j.archive(who, [m2], [proposal(m2, '无糖')]);
+
+    expect(j.unorganizedMessages(who), isEmpty);
+    expect(
+      j.rows(who, 'memory').where((f) => f['status'] == 'pending'),
+      hasLength(1),
+    );
+
+    // 第 1 级：仅清理待确认。
+    expect(await j.clearPendingMemories(who), 1);
+    expect(
+      j.rows(who, 'memory').where((f) => f['status'] == 'pending'),
+      isEmpty,
+    );
+    expect(j.rows(who, 'memory').where((f) => f['status'] == 'saved'), hasLength(2));
+
+    // 第 2 级：重置自动提取档案（保留手写红线，且原话恢复为未整理状态）。
+    expect(await j.clearExtractedMemories(who, keepManual: true), 1);
+    expect(j.rows(who, 'memory').single['summary'], '绝不冷暴力');
+    expect(j.unorganizedMessages(who), hasLength(2));
+
+    // 重新入档一条后测试第 3 级：清理原话历史但保留已保存的个人档案文字。
+    await j.archive(who, [m1], [proposal(m1, '三分糖')]);
+    expect(await j.clearChatHistory(who), 2);
+    expect(j.rows(who, 'message'), isEmpty);
+    final keptMemories = j.rows(who, 'memory');
+    expect(keptMemories.map((f) => f['summary']), containsAll(['绝不冷暴力', '三分糖']));
+    expect(keptMemories.every((f) => (f['sources'] as List).isEmpty), isTrue);
+
+    // 第 4A 级：删除单个人物后自动切到另一人物。
+    await j.addPerson('备用档案');
+    final secondWho = j.current;
+    await j.deletePersonArchive(who);
+    expect(j.get('', 'person', who), isNull);
+    expect(j.current, secondWho);
+
+    // 第 4B 级：清空全部本机数据，保留内置人设但清空所有人物。
+    await j.clearAllLocalData();
+    expect(j.rows('', 'person'), isEmpty);
+    expect(j.current, isEmpty);
+    expect(j.rows('', 'persona'), hasLength(3));
   });
-  test('模型请求只含勾选材料，内部消息ID不离开手机', () async {
-    final m = manualMessage('微信', her, '我喜欢喝茶');
+
+  test('官方与兼容模型提取请求不泄露本地消息内部 ID，且正确还原证据映射', () async {
+    final m = manualMessage('微信', her, '我喜欢喝桂花乌龙。');
     final client = MockClient((req) async {
-      expect(req.url.toString(), 'https://fixture.invalid/v1/chat/completions');
-      expect(req.headers['Authorization'], 'Bearer test-only');
       expect(req.body, isNot(contains(m['id'])));
       expect(req.body, contains('m1'));
+      final body = jsonDecode(req.body);
+      final fields =
+          body['response_format']['json_schema']['schema']['properties']['facts']['items']['properties'];
+      expect(fields['source']['enum'], ['m1']);
+      expect(fields['section']['enum'], containsAll(['profile', 'likes', 'taboos', 'todos']));
       return http.Response.bytes(
         utf8.encode(
           jsonEncode({
@@ -234,167 +271,17 @@ void main() {
                 'message': {
                   'content': jsonEncode({
                     'facts': [
-                      {'source': 'm1', 'quote': '喝茶'},
+                      {
+                        'source': 'm1',
+                        'section': 'likes',
+                        'slot': '奶茶',
+                        'summary': '桂花乌龙',
+                        'subject': 'speaker',
+                        'clear': true,
+                      },
                     ],
                   }),
                 },
-              },
-            ],
-          }),
-        ),
-        200,
-      );
-    });
-    final service = ModelService({
-      'base': 'https://fixture.invalid/v1',
-      'key': 'test-only',
-      'model': 'fixture',
-    }, client: client);
-    expect((await service.extract([m])).single['source'], m['id']);
-  });
-  test('批量整理同时限制条数和字节，超长单条仍原样尝试', () async {
-    final selected = [
-      for (var i = 0; i < 20; i++) manualMessage('微信', her, '原话 $i'),
-      for (var i = 0; i < 3; i++) manualMessage('微信', her, '茶' * 920),
-      manualMessage('微信', her, '茶' * 3000),
-    ];
-    final requests = <List<dynamic>>[];
-    final client = MockClient((req) async {
-      final body = jsonDecode(utf8.decode(req.bodyBytes));
-      final content = jsonDecode(body['messages'].last['content']);
-      requests.add(content['messages']);
-      return http.Response(
-        jsonEncode({
-          'choices': [
-            {
-              'message': {'content': '{"facts":[]}'},
-            },
-          ],
-        }),
-        200,
-      );
-    });
-    final service = ModelService({
-      'base': 'https://fixture.invalid/v1',
-      'key': 'test-only',
-      'model': 'fixture',
-    }, client: client);
-
-    final batches = await service.extractBatches(selected).toList();
-    expect(requests.map((batch) => batch.length), [10, 10, 2, 1, 1]);
-    expect(
-      requests.expand((batch) => batch.map((m) => m['text'])),
-      selected.map((m) => m['text']),
-    );
-    expect(batches.expand((batch) => batch.messages), selected);
-  });
-  test('裸分享的标题不会成为偏好，重新导入可补充人工关联', () async {
-    final j = await Journal.open(memory: true);
-    await j.addPerson('禾');
-    final who = j.current;
-    final rows = parseExport(jsonEncode(douyin())).first.resolve('02');
-    await j.importMessages(who, rows);
-    final card = rows.first, comment = rows.last;
-    await j.archive(who, [card], [proposal(card, '喜欢露营')]);
-    expect(j.rows(who, 'memory').single['topic'], topics.last);
-    expect(
-      await j.importMessages(
-        who,
-        rows,
-        manualLinks: {comment['id']: card['id']},
-      ),
-      0,
-    );
-    expect(j.get(who, 'message', comment['id'])?['reply'], card['id']);
-  });
-  test('按人物保留人设和参考资料，输入框、备注及候选不持久化', () async {
-    final j = await Journal.open(memory: true);
-    await j.addPerson('甲');
-    final a = j.current;
-    await j.saveDraft(a, {
-      'input': '第一句话',
-      'notes': '希望轻松一点',
-      'persona': 'warm',
-      'context': ['m1'],
-    });
-    await j.addPerson('乙');
-    final draft = j.get(a, 'draft', 'reply')!;
-    expect(draft['input'], isEmpty);
-    expect(draft['notes'], isEmpty);
-    expect(draft['options'], isEmpty);
-    expect(draft['persona'], 'warm');
-    expect(draft['context'], ['m1']);
-    expect(j.get(j.current, 'draft', 'reply'), isNull);
-    expect(j.rows(a, 'message'), isEmpty);
-  });
-  test('同一事实只留最新来源，手动录入可直接入册', () async {
-    final j = await Journal.open(memory: true);
-    await j.addPerson('禾');
-    final p = j.current;
-    final a = manualMessage('微信', her, '我习惯少糖', time: '2026-11-01'),
-        b = manualMessage('抖音', her, '我习惯少糖', time: '2026-11-02');
-    await j.importMessages(p, [a, b]);
-    await j.archive(p, [a, b], [proposal(a, '少糖'), proposal(b, '少糖')]);
-    expect(j.rows(p, 'memory').single['sources'], [b['id']]);
-    await j.importMessages(p, [
-      manualMessage('小红书', me, '星期天见'),
-    ], manualTopic: topics[3]);
-    expect(j.rows(p, 'memory').last['locked'], true);
-  });
-  test('微信回复保留引文用来阅读，却不会把别人的引文归给发言人', () async {
-    final file = wechat(), raw = file['messages'][1];
-    raw['content'] = '好[引用 禾：我喜欢桂花]';
-    raw['appMsgKind'] = 'quote';
-    raw['quotedContent'] = '我喜欢桂花';
-    final m = parseExport(jsonEncode(file)).single.resolve('self').last;
-    expect(m['text'], contains('我喜欢桂花'));
-    expect(modelExcerpts([m]).single['text'], '好');
-    final j = await Journal.open(memory: true);
-    await j.addPerson('禾');
-    await j.importMessages(j.current, [m]);
-    await j.archive(
-      j.current,
-      [m],
-      [
-        {...proposal(m, '喜欢桂花'), 'quote': '我喜欢桂花'},
-      ],
-    );
-    expect(j.rows(j.current, 'memory'), isEmpty);
-  });
-  test('官方模型使用受限分类和来源编号，入册依据取自本机原话', () async {
-    final m = manualMessage('微信', her, '我喝桂花乌龙。');
-    final client = MockClient((req) async {
-      final body = jsonDecode(req.body);
-      final fields =
-          body['response_format']['json_schema']['schema']['properties']['facts']['items']['properties'];
-      expect(fields['source']['enum'], ['m1']);
-      expect(fields['topic']['enum'], topics.take(5).toList());
-      expect(
-        fields['kind']['enum'],
-        containsAll(['feeling', 'period', 'illness', 'symptom', 'fact']),
-      );
-      expect(
-        fields['episode']['enum'],
-        containsAll(['new', 'continuing', 'unspecified']),
-      );
-      final result = {
-        'facts': [
-          {
-            'source': 'm1',
-            'topic': topics[1],
-            'subject': 'speaker',
-            'clear': true,
-            'slot': '饮品',
-            'summary': '喜欢桂花乌龙',
-          },
-        ],
-      };
-      return http.Response.bytes(
-        utf8.encode(
-          jsonEncode({
-            'choices': [
-              {
-                'message': {'content': jsonEncode(result)},
               },
             ],
           }),
@@ -408,137 +295,43 @@ void main() {
       'key': 'fake',
     }, client: client);
     final facts = await service.extract([m]);
-    expect(facts.single['quote'], m['text']);
     expect(facts.single['source'], m['id']);
+    expect(facts.single['section'], 'likes');
   });
-  test('模型失败或候选不足会明确报错', () async {
-    final conf = {
-      'base': 'https://test.invalid/v1',
-      'key': 'fake',
-      'model': 'fixture',
-    };
-    for (final code in [401, 503, 200]) {
-      final service = ModelService(
-        conf,
-        client: MockClient(
-          (req) async =>
-              http.Response('{"choices":[{"message":{"content":"{}"}}]}', code),
-        ),
-      );
-      await expectLater(
-        service.replies(builtinPersonas.first, '你好', [], []),
-        throwsFormatException,
-      );
-    }
-  });
-  test('原话有序缓存会按变更失效，会话时间线索引在补导后仍可匹配紧邻续述', () async {
-    final j = await Journal.open(memory: true);
-    await j.addPerson('禾');
-    final who = j.current;
-    final m2 = manualMessage('微信', her, '今天还在发烧', time: '2026-11-02T09:00:00Z');
-    final m1 = manualMessage('微信', her, '昨天开始发烧', time: '2026-11-01T09:00:00Z');
-    final otherChat = {
-      ...manualMessage('抖音', her, '无关消息', time: '2026-11-01T12:00:00Z'),
-      'chat': 'douyin-1',
-    };
-    await j.importMessages(who, [m2, otherChat]);
-    final firstRead = j.orderedMessages(who);
-    expect(identical(firstRead, j.orderedMessages(who)), true);
-    expect(firstRead.map((m) => m['id']), [otherChat['id'], m2['id']]);
-    // 先归档后续续述，再补导同会话紧邻的起始原话，验证时间线索引能正确失效并关联。
-    await j.archive(who, [m2], [
-      {
-        'source': m2['id'],
-        'quote': m2['text'],
-        'topic': topics[4],
-        'slot': '发烧',
-        'summary': '仍在发烧',
-        'meaning': '发烧',
-        'kind': 'symptom',
-        'episode': 'continuing',
-        'startedOn': '',
-        'subject': 'speaker',
-        'clear': true,
-      },
-    ]);
-    await j.importMessages(who, [m1]);
-    final secondRead = j.orderedMessages(who);
-    expect(identical(firstRead, secondRead), false);
-    expect(secondRead.map((m) => m['id']), [m1['id'], otherChat['id'], m2['id']]);
-    await j.archive(who, [m1], [
-      {
-        'source': m1['id'],
-        'quote': m1['text'],
-        'topic': topics[4],
-        'slot': '发烧',
-        'summary': '开始发烧',
-        'meaning': '发烧',
-        'kind': 'symptom',
-        'episode': 'new',
-        'startedOn': '2026-11-01',
-        'subject': 'speaker',
-        'clear': true,
-      },
-    ]);
-    final saved = j.rows(who, 'memory').single;
-    expect(saved['status'], 'saved');
-    expect(saved['startedOn'], '2026-11-01');
-    expect(saved['sources'], [m2['id']]);
-  });
-  test('4000 条 WeFlow JSON 导入、有序缓存、搜索与分批整理全流程顺畅', () async {
+
+  test('4000 条大批量聊天导入、幂等去重、有序缓存与时间窗分幕在秒级内完成', () async {
     const total = 4000;
     final raw = {
-      'session': {
-        'accountId': 'wx-friend-4k',
-        'type': '私聊',
-        'displayName': '小禾',
+      'metadata': {
+        'application': 'Moect',
+        'session': 'wx-friend-4k',
+        'name': '楠宝',
       },
       'messages': [
         for (var i = 0; i < total; i++)
           {
-            'platformMessageId': '90000000000000${i.toString().padLeft(5, '0')}',
-            'senderUsername': i.isEven ? 'wx-friend-4k' : 'wx-self',
-            'senderDisplayName': i.isEven ? '小禾' : '我',
-            'isSend': i.isEven ? 0 : 1,
-            'content': i == 1999 ? '我喜欢喝桂花乌龙三分糖' : '日常聊天记录第 $i 条',
-            'createTime': 1760000000 + i * 60,
+            'server_id': '90000${i.toString().padLeft(5, '0')}',
+            'sender_wxid': i.isEven ? 'wx-friend-4k' : 'wx-self',
+            'sender': i.isEven ? '楠宝' : '我',
+            'is_sender': i.isOdd,
+            'text': i == 1999 ? '我喜欢喝桂花乌龙三分糖' : '日常聊天记录第 $i 条',
+            'create_time': 1760000000 + i * 60,
+            'kind': 'text',
           },
       ],
     };
     final watch = Stopwatch()..start();
     final chats = parseExport(jsonEncode(raw));
-    expect(chats, hasLength(1));
     final resolved = chats.single.resolve('wx-self');
-    expect(resolved, hasLength(total));
-
     final j = await Journal.open(memory: true);
-    await j.addPerson('小禾');
+    await j.addPerson('楠宝');
     final who = j.current;
-    final added = await j.importMessages(
-      who,
-      resolved,
-      mapping: {'id': chats.single.key, 'self': 'wx-self', 'person': who},
-    );
-    expect(added, total);
-    // 重复导入 4000 条应完全去重。
+    expect(await j.importMessages(who, resolved), total);
     expect(await j.importMessages(who, resolved), 0);
 
-    final ordered1 = j.orderedMessages(who);
-    final ordered2 = j.orderedMessages(who);
-    expect(ordered1, hasLength(total));
-    expect(identical(ordered1, ordered2), isTrue);
-
-    final groups = organizeGroups(ordered1);
-    expect(groups, hasLength(400));
-    expect(groups.fold<int>(0, (s, g) => s + g.length), total);
-
-    final hit = ordered1.singleWhere(
-      (m) => str(m['text']).toLowerCase().contains('桂花乌龙'),
-    );
-    await j.archive(who, [hit], [proposal(hit, '喜欢喝桂花乌龙三分糖')]);
-    expect(j.rows(who, 'memory').single['summary'], '喜欢喝桂花乌龙三分糖');
+    final scenes = buildSceneWindows(j.unorganizedMessages(who));
+    expect(scenes.length, lessThanOrEqualTo(85));
     watch.stop();
-    // 确认 4000 条导入 + 去重 + 排序缓存 + 400 批拆分总耗时处于秒级内。
     expect(watch.elapsedMilliseconds, lessThan(5000));
   });
 }

@@ -1,4 +1,4 @@
-"""在 Windows 上仅用回环地址预览虚构手帐；退出进程即停止服务。"""
+"""在 Windows 本机回环地址启动本地网页版《记得》，退出进程即停止服务。"""
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from http.client import HTTPException, HTTPSConnection
@@ -9,17 +9,17 @@ import webbrowser
 
 
 class PreviewHandler(SimpleHTTPRequestHandler):
-    """为 Flutter 的字体子集请求提供随包附带的中文字体。"""
+    """为 Flutter Web 提供本机静态资源与阿里云百炼模型目录同源转发。"""
 
     def translate_path(self, path):
-        """未单独打包的中文子集使用本地的同字族字体。"""
+        """未单独打包的中文子集使用本地同字族字体兜底。"""
         resolved = Path(super().translate_path(path))
         if not resolved.is_file() and path.startswith("/fonts/fallback/notosanssc/") and resolved.suffix == ".woff2":
             return str(Path(self.directory) / "fonts/fallback/roboto/v32/KFOmCnqEu92Fr1Me4GZLCzYlKw.woff2")
         return str(resolved)
 
     def do_GET(self):
-        """百炼目录不接受浏览器跨域请求；只转发固定主机的目录和整数页码。"""
+        """百炼目录不接受浏览器直接跨域请求；仅转发固定主机的目录和整数页码。"""
         page = re.fullmatch(r"/letterbook-catalog/bailian/([1-9][0-9]*)", self.path)
         if not page:
             return super().do_GET()
@@ -46,13 +46,13 @@ class PreviewHandler(SimpleHTTPRequestHandler):
 
 
 def main():
-    """在空闲本地端口打开预览，无需登录或联网。"""
+    """在空闲本机回环端口打开《记得》网页端。"""
     root = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else Path(__file__).resolve().parent / "site"
     if not (root / "main.dart.js").is_file():
-        raise SystemExit("未找到编译后的预览文件，请完整解压预览包。")
+        raise SystemExit("未找到编译后的网页文件，请先编译或完整解压预览包。")
     with ThreadingHTTPServer(("127.0.0.1", 0), partial(PreviewHandler, directory=str(root))) as server:
         url = f"http://127.0.0.1:{server.server_port}/"
-        print(f"手帐演示已打开 {url}\n关闭此窗口即可停止。", flush=True)
+        print(f"《记得》本机页面已打开：{url}\n关闭此窗口即可停止服务。", flush=True)
         webbrowser.open(url)
         try:
             server.serve_forever()
@@ -62,4 +62,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-

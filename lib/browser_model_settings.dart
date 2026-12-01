@@ -4,17 +4,25 @@ import 'dart:math' as math;
 import 'dart:typed_data';
 import 'package:web/web.dart' as web;
 
-@JS('window.sessionStorage')
-external _TabStorage get _tab;
+@JS('window.localStorage')
+external _WebStorage get _local;
 
-extension type _TabStorage(JSObject _) implements JSObject {
+@JS('window.sessionStorage')
+external _WebStorage get _session;
+
+extension type _WebStorage(JSObject _) implements JSObject {
   external JSString? getItem(JSString key);
   external void setItem(JSString key, JSString value);
+  external void removeItem(JSString key);
 }
 
 const _storageKey = 'letterbook.model.config';
+const _journalSnapshotKey = 'letterbook.journal.v3';
 
-/// 预览中的附件使用浏览器选图器，在本机解码、缩小并去除原图元数据。
+/// 选中的导出文件包含文件名与文本正文。
+typedef PickedExportFile = ({String name, String content});
+
+/// 浏览器中使用系统文件选择框选图，在本机解码、等比缩放并去除原图元数据。
 Future<List<Uint8List>> pickScreenshots() async {
   final input = web.HTMLInputElement()
     ..type = 'file'
@@ -41,7 +49,36 @@ Future<List<Uint8List>> pickScreenshots() async {
   return [for (final file in await selection.future) await _asJpeg(file)];
 }
 
-/// 在本机解码一张图片并释放位图，避免多选时并行持有所有大图。
+/// 浏览器弹出文件选择器读取本地导出的微信 Moect / 抖音 ChatLab / 小红书 JSON、JSONL 或 TXT 文件。
+Future<PickedExportFile?> pickExportFile() async {
+  final input = web.HTMLInputElement()
+    ..type = 'file'
+    ..multiple = false
+    ..accept = '.json,.jsonl,.txt,application/json,text/plain';
+  final selection = Completer<web.File?>();
+  input.addEventListener(
+    'change',
+    ((web.Event _) {
+      final files = input.files;
+      selection.complete(
+        files != null && files.length > 0 ? files.item(0) : null,
+      );
+    }).toJS,
+  );
+  input.addEventListener(
+    'cancel',
+    ((web.Event _) {
+      selection.complete(null);
+    }).toJS,
+  );
+  input.click();
+  final file = await selection.future;
+  if (file == null) return null;
+  final text = (await file.text().toDart).toDart;
+  return (name: file.name, content: text);
+}
+
+/// 在本机解码一张图片并立即释放位图，避免多选时并行持有所有大图。
 Future<Uint8List> _asJpeg(web.File file) async {
   final bitmap = await web.window.createImageBitmap(file).toDart;
   try {
@@ -59,11 +96,55 @@ Future<Uint8List> _asJpeg(web.File file) async {
   }
 }
 
-/// 标签页刷新或重进设置可以回填；关闭标签页后不长期保存密钥。
-Future<String?> readModelSettings([String? feature]) async => _tab
-    .getItem((feature == null ? _storageKey : '$_storageKey.$feature').toJS)
-    ?.toDart;
+/// 优先读取 localStorage 配置，兼容旧版保存在 sessionStorage 中的本标签页配置。
+Future<String?> readModelSettings([String? feature]) async {
+  final k = (feature == null ? _storageKey : '$_storageKey.$feature').toJS;
+  return (_local.getItem(k) ?? _session.getItem(k))?.toDart;
+}
 
-/// 浏览器没有 iOS Keychain，凭据只进入当前预览标签页的会话存储。
-Future<void> saveModelSettings(String feature, String json) async =>
-    _tab.setItem('$_storageKey.$feature'.toJS, json.toJS);
+/// 将模型配置保存在本地浏览器存储中，重开本地预览无需每次重填。
+Future<void> saveModelSettings(String feature, String json) async {
+  final k = '$_storageKey.$feature'.toJS;
+  if (json.isEmpty) {
+    _local.removeItem(k);
+    _session.removeItem(k);
+  } else {
+    _local.setItem(k, json.toJS);
+  }
+}
+
+/// 清除本地浏览器中保存的模型凭据。
+Future<void> clearAllModelSettings() async {
+  for (final suffix in [
+    '',
+    '.screenshot',
+    '.memory',
+    '.reply',
+    '.batch',
+    '.provider.openai',
+    '.provider.google',
+    '.provider.deepseek',
+    '.provider.qwen',
+    '.provider.custom',
+  ]) {
+    _local.removeItem('$_storageKey$suffix'.toJS);
+    _session.removeItem('$_storageKey$suffix'.toJS);
+  }
+}
+
+/// Web 真实模式下从 localStorage 恢复手帐状态快照。
+Future<String?> readWebJournalSnapshot() async =>
+    _local.getItem(_journalSnapshotKey.toJS)?.toDart;
+
+/// Web 真实模式下持久化手帐状态快照；清空时移除键。
+Future<void> saveWebJournalSnapshot(String json) async {
+  if (json.isEmpty) {
+    _local.removeItem(_journalSnapshotKey.toJS);
+  } else {
+    try {
+      _local.setItem(_journalSnapshotKey.toJS, json.toJS);
+    } catch (_) {
+      // 超出浏览器单域配额时保留内存态运行，避免阻断当次操作。
+    }
+  }
+}

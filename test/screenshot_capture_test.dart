@@ -190,14 +190,14 @@ void main() {
     await tapText(t, '门口见。');
     await tapText(t, '移除此条');
     await tapText(t, '只保存原话');
-    await tapText(t, '约定与承诺');
+    await tapText(t, '需要改进的点');
     await tapText(t, '保存到测试手帐的手帐');
     final saved = j.rows(j.current, 'message');
     expect(saved.map((m) => m['text']), ['明早几点？', '十点吧', '11:38', '门口见。']);
     expect(saved.map((m) => m['speaker']), [her, me, me, her]);
     expect(
-      j.rows(j.current, 'memory').map((f) => f['topic']),
-      everyElement('约定与承诺'),
+      j.rows(j.current, 'memory').map((f) => f['section']),
+      everyElement('todos'),
     );
   });
 

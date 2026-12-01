@@ -2,6 +2,7 @@ import 'domain.dart';
 
 const memoryKinds = ['fact', 'feeling', 'period', 'illness', 'symptom'];
 const episodeRelations = ['new', 'separate', 'continuing', 'unspecified'];
+const mergeModes = ['auto', 'append', 'replace'];
 
 /// 仅接受实际存在的完整日期，避免日期解析器把 2 月 30 日自动滚到三月。
 bool validStartDate(Object? value) =>
@@ -9,13 +10,20 @@ bool validStartDate(Object? value) =>
     RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(value) &&
     DateTime.tryParse(value)?.toIso8601String().split('T').first == value;
 
-/// 新提取协议成组校验；完全没有这些字段的是升级前已经发出的批任务。
+/// 校验模型返回的提取元数据（兼容新版 section 字段与历史批次）。
 bool validMemoryMetadata(Doc p) {
   if (!['kind', 'meaning', 'episode', 'startedOn'].any(p.containsKey)) {
     return true;
   }
   final start = p['startedOn'];
-  return memoryKinds.contains(p['kind']) &&
+  final validSec =
+      !p.containsKey('section') ||
+      extractableSections.any((s) => s.name == p['section']);
+  final validMerge =
+      !p.containsKey('mergeMode') || mergeModes.contains(p['mergeMode']);
+  return validSec &&
+      validMerge &&
+      memoryKinds.contains(p['kind']) &&
       p['meaning'] is String &&
       str(p['meaning']).trim().isNotEmpty &&
       episodeRelations.contains(p['episode']) &&
@@ -35,7 +43,7 @@ final _feeling = RegExp(
   r'^(?:我|她|他|自己|今天|昨天|现在|最近|当天|当时|还是|仍然|又|也|感觉|感到|觉得|有点儿?|非常|真的|特别|有些|太|好|很|比较|身心|身体|并不|不再|不)*'
   r'(?:累|困|饿|疲倦|疲惫|疲劳|困倦|犯困|肚子饿)(?:死了|极了|得很|了|啊|呀|哦)?$',
 );
-final _healthWords = {
+const healthWords = {
   '月经': 'period',
   '经期': 'period',
   '例假': 'period',
@@ -50,11 +58,11 @@ final _healthWords = {
   '痛经': 'symptom',
 };
 
-/// 旧记录没有模型分类。仅识别独立的感受或明确的健康词，不按原话中的一个关键词删整句。
+/// 旧记录没有模型分类时，仅识别独立的感受或明确健康词。
 String _legacyKind(String slot, String text) {
   if (_feeling.hasMatch(text)) return 'feeling';
-  return _healthWords[slot] ??
-      _healthWords[text] ??
+  return healthWords[slot] ??
+      healthWords[text] ??
       (slot == '疾病'
           ? 'illness'
           : slot == '症状'
@@ -84,9 +92,9 @@ String _legacySummary(String text, Doc message, Object? topic) {
   return text;
 }
 
-/// 将稳定事项和值用于比对；模型给旧批次留下的简单主宾倒装也可在本机识别。
+/// 标准化提取出的记忆字段，计算新版文档板块 `section`、兼容 `topic` 及去重事项标识 `item`。
 Doc memoryFields(Doc p, Doc message) {
-  final legacy = p['kind'] == null;
+  final legacy = p['kind'] == null && p['section'] == null;
   final slot = str(p['slot']).trim();
   var summary = legacy
       ? _legacySummary(str(p['summary']).trim(), message, p['topic'])
@@ -98,21 +106,34 @@ Doc memoryFields(Doc p, Doc message) {
   if (kind.isEmpty) kind = 'fact';
   if (p['status'] == null &&
           _feeling.hasMatch(_word(message['authored'] ?? message['text'])) ||
-      p['topic'] == topics[4] &&
+      (p['topic'] == topics[4] || p['section'] == ProfileSection.profile.name) &&
           _feeling.hasMatch(plain.replaceFirst(_datePrefix, ''))) {
     kind = 'feeling';
   }
+
   var meaning = _word(p['meaning'] ?? plain);
   var item = slot;
   if (kind == 'period') item = '经期';
   if (kind == 'symptom' || kind == 'illness') {
-    if (_healthWords.containsKey(plain)) item = plain;
+    if (healthWords.containsKey(plain)) item = plain;
     if (item == '头疼') item = '头痛';
     if (item == '发热') item = '发烧';
     if (item == '疾病' || item == '症状') item = meaning;
   }
-  if (p['topic'] == topics[1]) {
-    // 只统一完整简单句的主宾语序，其余表达沿用模型给出的完整语义。
+
+  final rawSec = resolveSection(
+    section: p['section'],
+    legacyTopic: p['topic'],
+    slot: slot,
+    summary: summary,
+    kind: kind,
+    speaker: str(message['speaker'] ?? p['speaker'] ?? her),
+  );
+
+  // 饮食喜恶简单句统一主宾语序，保证“我不吃香菜”与“香菜我也不吃”识别为同一事项。
+  if (p['topic'] == topics[1] ||
+      rawSec == ProfileSection.likes ||
+      rawSec == ProfileSection.dislikes) {
     final normal = RegExp(
       r'^我?(?:现在)?(不吃|吃)([\u4e00-\u9fff]{1,8}?)(?:了)?$',
     ).firstMatch(meaning);
@@ -125,11 +146,35 @@ Doc memoryFields(Doc p, Doc message) {
       if (legacy) summary = meaning;
     }
   }
+
+  final finalSection = resolveSection(
+    section: p['section'],
+    legacyTopic: p['topic'],
+    slot: item,
+    summary: summary,
+    kind: kind,
+    speaker: str(message['speaker'] ?? p['speaker'] ?? her),
+  );
+
+  // 待办清单与相处指南按具体事项含义区分，避免多条不同待办因共用宽泛槽位名而误判冲突。
+  if (finalSection.layout == SectionLayout.checklist ||
+      finalSection.layout == SectionLayout.guide) {
+    item = meaning;
+  }
+
   return {
     'kind': kind,
+    'section': finalSection.name,
+    'topic': str(p['topic']).isNotEmpty
+        ? str(p['topic'])
+        : legacyTopicForSection(finalSection),
     'item': item,
     'meaning': meaning,
     'summary': summary,
+    if (finalSection.layout == SectionLayout.checklist)
+      'done': p['done'] == true,
+    if (p['mergeMode'] is String && mergeModes.contains(p['mergeMode']))
+      'mergeMode': p['mergeMode'],
     if (p['startedOn'] is String && str(p['startedOn']).isNotEmpty)
       'startedOn': p['startedOn'],
   };
@@ -139,14 +184,47 @@ Doc memoryFields(Doc p, Doc message) {
 bool isHealthMemory(Doc f) =>
     ['period', 'illness', 'symptom'].contains(f['kind']);
 
-/// 同一人物内仍按说话人、分类、具体事项及事实类型隔离。
-bool sameMemoryMatter(Doc a, Doc b) =>
-    a['speaker'] == b['speaker'] &&
-    a['topic'] == b['topic'] &&
-    (a['kind'] ?? 'fact') == (b['kind'] ?? 'fact') &&
-    (a['item'] ?? a['slot']) == (b['item'] ?? b['slot']);
+/// 判断某个板块的同一槽位是否天然支持多项并列聚合（如喜欢的多种花、多种食物、多个闺蜜）。
+bool isAggregatableSection(ProfileSection s) =>
+    s == ProfileSection.likes ||
+    s == ProfileSection.dislikes ||
+    s == ProfileSection.circle;
 
-/// 同时或缺失时间时按稳定来源 ID 打破平局，结果不受导入和批任务完成顺序影响。
+/// 将同一槽位的新增偏好去重合并为紧凑文本（例如“满天星和玫瑰” + “郁金香” -> “满天星和玫瑰，郁金香”）。
+String mergeSlotValues(String existing, String addition) {
+  final base = existing.trim();
+  final extra = addition.trim();
+  if (base.isEmpty) return extra;
+  if (extra.isEmpty || base.contains(extra)) return base;
+  if (extra.contains(base)) return extra;
+
+  final splitter = RegExp(r'[，,、；;]+');
+  final parts = <String>[];
+  for (final token in [...base.split(splitter), ...extra.split(splitter)]) {
+    final cleaned = _word(token);
+    if (cleaned.isNotEmpty && !parts.any((p) => p == cleaned)) {
+      parts.add(cleaned);
+    }
+  }
+  return parts.join('，');
+}
+
+/// 判断两条记忆是否指向同一个具体事项：
+/// - 喜好与忌口之间共享同一 `item`（如从“不吃香菜”变为“吃香菜”），以便准确捕获前后矛盾！
+/// - 清单与指南仅在 `meaning` 相同时视为同一条。
+bool sameMemoryMatter(Doc a, Doc b) {
+  if (a['speaker'] != b['speaker']) return false;
+  if ((a['kind'] ?? 'fact') != (b['kind'] ?? 'fact')) return false;
+  final sa = sectionOf(a), sb = sectionOf(b);
+  final tastePair =
+      {sa, sb}.every(
+        (s) => s == ProfileSection.likes || s == ProfileSection.dislikes,
+      );
+  if (!tastePair && sa != sb) return false;
+  return (a['item'] ?? a['slot']) == (b['item'] ?? b['slot']);
+}
+
+/// 同时或缺失时间时按稳定来源 ID 打破平局，结果不受导入和提取完成顺序影响。
 int compareEvidence(Doc a, Doc b) {
   final at = DateTime.tryParse(str(a['time'])),
       bt = DateTime.tryParse(str(b['time']));

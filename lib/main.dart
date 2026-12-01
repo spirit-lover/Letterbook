@@ -2,7 +2,7 @@ import 'package:flutter/cupertino.dart';
 import 'app.dart';
 import 'journal.dart';
 
-/// 打开本机数据库后展示手帐；启动失败保留文件并提供重试。
+/// 打开本机数据库（或本地 Web 存储）后展示手帐；启动失败保留数据并提供重试。
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const Start());
@@ -19,7 +19,7 @@ class Start extends StatefulWidget {
 class _StartState extends State<Start> {
   late Future<Journal> opening = load();
 
-  /// 浏览器仅使用虚构演示数据，不读取设备存储。
+  /// 仅当显式传入 DEMO 编译常量时使用纯内存虚构档案；正式 iOS 与本地 Web 均持久化真实数据。
   Future<Journal> load() async {
     final j = await Journal.open(memory: demo);
     if (demo) await seedDemo(j);

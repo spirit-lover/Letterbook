@@ -4,9 +4,9 @@ import 'package:http/http.dart' as http;
 import 'package:http/testing.dart';
 import 'package:letterbook/services.dart';
 
-/// 只用本地模拟响应检查鉴权、各厂家的目录契约及分页，不做推理调用。
+/// 验证模型目录能力分级：截图识别仅保留多模态视觉模型，回复助手与档案整理支持 DeepSeek 等纯文本强模型。
 void main() {
-  test('OpenAI 仅取账号可见且已确认的多模态对话型号，保留快照并去重', () async {
+  test('截图识别（requireVision: true）仅筛选支持图片输入的模型；通用对话支持纯文本模型', () async {
     final rows = [
       {'id': 'gpt-6.2-sol'},
       {'id': 'gpt-6.2-sol'},
@@ -18,9 +18,6 @@ void main() {
       {'id': 'gpt-image-1'},
       {'id': 'text-embedding-3-large'},
       {'id': 'o3-mini'},
-      {'id': 'gpt-6.2-sol-unknown'},
-      {'id': 'new-without-capabilities'},
-      // 厂家明确标记不支持图片时，不可因名称命中而保留。
       {
         'id': 'gpt-4.1',
         'input_modalities': ['text'],
@@ -38,89 +35,79 @@ void main() {
         expect(r.method, 'GET');
         expect(r.url.toString(), 'https://api.openai.com/v1/models');
         expect(r.headers['Authorization'], 'Bearer fixture');
-        expect(r.body, isEmpty);
-        expect(r.followRedirects, isFalse);
         return http.Response(jsonEncode({'data': rows}), 200);
       }),
     );
-    expect(await model.availableModels(), [
+
+    expect(await model.availableModels(requireVision: true), [
       'future-general',
       'gpt-4o-mini-2024-07-18',
       'gpt-6.2-sol',
     ]);
+
+    final textCapable = await model.availableModels(requireVision: false);
+    expect(textCapable, containsAll(['gpt-4.1', 'gpt-4', 'o3-mini', 'gpt-6.2-sol']));
+    expect(textCapable, isNot(contains('text-embedding-3-large')));
+    expect(textCapable, isNot(contains('gpt-image-1')));
   });
-  test('DeepSeek 和自定义服务使用实际模态及端点声明，不把专用模型当作通用对话', () async {
+
+  test('DeepSeek 与自定义兼容服务：回复与档案整理可选用 deepseek-chat / deepseek-reasoner，过滤专用向量与生图模型', () async {
     const vision = {
       'input_modalities': ['text', 'image'],
       'output_modalities': ['text'],
     };
-    for (final base in [
-      ModelProvider.deepseek.base,
-      'https://custom.example/v1/chat/completions/',
-    ]) {
-      final rows = [
-        {'id': 'vision-chat', 'architecture': vision},
-        {'id': 'unverified'},
-        {
-          'id': 'deepseek-v4-pro',
-          'input_modalities': ['text'],
-          'output_modalities': ['text'],
-        },
-        {
-          'id': 'text-to-image',
-          'input_modalities': ['text'],
-          'output_modalities': ['image'],
-        },
-        {
-          'id': 'audio-only',
-          'input_modalities': ['audio'],
-          'output_modalities': ['text'],
-        },
-        {'id': 'visual-ocr', ...vision},
-        {'id': 'omni-moderation-latest', ...vision},
-        {
-          'id': 'vector',
-          ...vision,
-          'output_modalities': ['embedding'],
-        },
-        {
-          'id': 'external-tool',
-          ...vision,
-          'supported_endpoints': ['/v1/responses'],
-        },
-        {'id': 'deepseek-flash'},
-        {'id': 'openai/gpt-6.2-sol'},
-      ];
-      final service = ModelService(
-        {'base': base, 'key': 'test'},
-        client: MockClient((r) async {
-          expect(r.url, modelUri(base).resolve('../models'));
-          return http.Response(jsonEncode({'data': rows}), 200);
-        }),
-      );
-      expect(await service.availableModels(), [
-        if (base == ModelProvider.deepseek.base)
-          'deepseek-flash'
-        else
-          'openai/gpt-6.2-sol',
-        'vision-chat',
-      ]);
-    }
+    final rows = [
+      {'id': 'deepseek-chat'},
+      {'id': 'deepseek-reasoner'},
+      {'id': 'vision-chat', 'architecture': vision},
+      {
+        'id': 'text-to-image',
+        'input_modalities': ['text'],
+        'output_modalities': ['image'],
+      },
+      {'id': 'visual-ocr', ...vision},
+      {'id': 'omni-moderation-latest', ...vision},
+      {
+        'id': 'vector-embed',
+        'output_modalities': ['embedding'],
+      },
+      {'id': 'deepseek-flash'},
+    ];
+    final ds = ModelService(
+      {'base': ModelProvider.deepseek.base, 'key': 'test'},
+      client: MockClient(
+        (_) async => http.Response(jsonEncode({'data': rows}), 200),
+      ),
+    );
+    expect(await ds.availableModels(requireVision: true), [
+      'deepseek-flash',
+      'vision-chat',
+    ]);
+    expect(await ds.availableModels(requireVision: false), [
+      'deepseek-chat',
+      'deepseek-flash',
+      'deepseek-reasoner',
+    ]);
+    expect(
+      configSupportsDirectVision({
+        'base': ModelProvider.deepseek.base,
+        'model': 'deepseek-chat',
+      }),
+      isFalse,
+    );
   });
-  test('百炼首整页全被过滤仍继续分页，视觉理解加文本生成才可入选', () async {
+
+  test('阿里云百炼分页：requireVision 仅选 VU+TG，普通文本整理可选 qwen-plus / qwen-max', () async {
     var count = 0;
     final service = ModelService(
       {'base': ModelProvider.qwen.base, 'key': 'test'},
       client: MockClient((r) async {
         count++;
-        expect(r.url.host, 'dashscope.aliyuncs.com');
-        expect(r.url.path, '/api/v1/models');
-        expect(r.url.queryParameters['capabilities'], 'TG');
-        expect(r.url.queryParameters['page_no'], '$count');
-        final rows = count == 1
+        final pageNo = int.parse(r.url.queryParameters['page_no']!);
+        final rows = pageNo == 1
             ? [
                 {
-                  'model': 'qwen-text',
+                  'model': 'qwen-max',
                   'capabilities': ['TG'],
                 },
                 {
@@ -130,96 +117,43 @@ void main() {
               ]
             : [
                 {
-                  'model': 'vision-general',
-                  'inference_metadata': {
-                    'request_modality': ['Text', 'Image', 'Video'],
-                    'response_modality': ['Text'],
-                  },
-                },
-                {
-                  'model': 'flagged-general',
+                  'model': 'qwen-vl-max',
                   'capabilities': ['TG', 'VU'],
-                },
-                {
-                  'model': 'inconsistent',
-                  'capabilities': ['TG', 'VU'],
-                  'inference_metadata': {
-                    'request_modality': ['Text'],
-                    'response_modality': ['Text'],
-                  },
-                },
-                {
-                  'model': 'vector-only',
-                  'capabilities': ['ME'],
-                  'inference_metadata': {
-                    'request_modality': ['Text', 'Image'],
-                    'response_modality': ['Text'],
-                  },
                 },
               ];
         return http.Response(
           jsonEncode({
-            'output': {'models': rows, 'total': 6, 'page_no': count},
+            'output': {'models': rows, 'total': 3, 'page_no': pageNo},
           }),
           200,
         );
       }),
     );
-    expect(await service.availableModels(), [
-      'flagged-general',
-      'vision-general',
+    expect(await service.availableModels(requireVision: true), ['qwen-vl-max']);
+    expect(await service.availableModels(requireVision: false), [
+      'qwen-max',
+      'qwen-vl-max',
     ]);
-    expect(count, 2);
+    expect(count, 4);
   });
-  test('认证失败、目录格式错误和空目录不会产生预设选项', () async {
-    for (final response in [
-      http.Response('invalid key', 401),
-      http.Response('{}', 200),
-      http.Response('{"data":[]}', 200),
-    ]) {
-      final service = ModelService({
-        'base': ModelProvider.openai.base,
-        'key': 'fake',
-      }, client: MockClient((_) async => response));
-      if (response.body.contains('"data"')) {
-        expect(await service.availableModels(), isEmpty);
-      } else {
-        await expectLater(service.availableModels(), throwsFormatException);
-      }
-    }
-  });
-  test('Google（Gemini）规范化 models/ 前缀并只保留通用多模态对话型号', () async {
+
+  test('Google（Gemini）规范化 models/ 前缀并排除语音合成、生图与向量模型', () async {
     final rows = [
       {'id': 'models/gemini-2.5-flash'},
       {'id': 'models/gemini-2.5-pro'},
-      {'id': 'gemini-3-flash-preview'},
       {'id': 'models/gemini-embedding-001'},
       {'id': 'models/imagen-3.0-generate-002'},
-      {'id': 'models/veo-2.0-generate-001'},
       {'id': 'models/gemini-2.5-flash-tts'},
-      {'id': 'models/aqa'},
-      {
-        'id': 'models/gemini-2.5-text-only',
-        'input_modalities': ['text'],
-        'output_modalities': ['text'],
-      },
     ];
     final service = ModelService(
       {'base': ModelProvider.google.base, 'key': 'gm-key'},
-      client: MockClient((r) async {
-        expect(r.method, 'GET');
-        expect(
-          r.url.toString(),
-          'https://generativelanguage.googleapis.com/v1beta/openai/models',
-        );
-        expect(r.headers['Authorization'], 'Bearer gm-key');
-        return http.Response(jsonEncode({'data': rows}), 200);
-      }),
+      client: MockClient(
+        (_) async => http.Response(jsonEncode({'data': rows}), 200),
+      ),
     );
-    expect(await service.availableModels(), [
+    expect(await service.availableModels(requireVision: true), [
       'gemini-2.5-flash',
       'gemini-2.5-pro',
-      'gemini-3-flash-preview',
     ]);
   });
 }

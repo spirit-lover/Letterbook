@@ -25,6 +25,11 @@ import ImageIO
   private func handle(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     switch call.method {
     case "readConfig", "writeConfig": keychain(call, result: result)
+    case "clearConfigs":
+      let query: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service]
+      let status = SecItemDelete(query as CFDictionary)
+      if status == errSecSuccess || status == errSecItemNotFound { result(true) }
+      else { result(failure("无法清理设备钥匙串。")) }
     case "openURL":
       guard let text = call.arguments as? String, let url = URL(string: text),
             ["http", "https"].contains(url.scheme?.lowercased() ?? ""), url.host != nil else {
@@ -45,7 +50,9 @@ import ImageIO
         picker.delegate = self
         root.present(picker, animated: true)
       } else {
-        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json, .plainText], asCopy: true)
+        var types: [UTType] = [.json, .plainText, .text]
+        if let jsonl = UTType(filenameExtension: "jsonl") { types.append(jsonl) }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: types, asCopy: true)
         picker.delegate = self
         root.present(picker, animated: true)
       }
@@ -53,7 +60,7 @@ import ImageIO
     }
   }
 
-  /// 每项功能使用独立钥匙串账户；旧版未带功能名的调用仍使用原有条目。
+  /// 每项功能或服务商使用独立钥匙串账户；旧版未带功能名的调用仍兼容读取。
   private func keychain(_ call: FlutterMethodCall, result: @escaping FlutterResult) {
     let fields = call.arguments as? [String: String]
     var account = "endpoint"
@@ -76,6 +83,12 @@ import ImageIO
       result(String(data: data, encoding: .utf8))
     } else {
       guard let text = fields?["value"] ?? (call.arguments as? String) else { result(failure("模型配置无效。")); return }
+      if text.isEmpty {
+        let status = SecItemDelete(base as CFDictionary)
+        if status == errSecSuccess || status == errSecItemNotFound { result(true) }
+        else { result(failure("无法清除设备钥匙串条目。")) }
+        return
+      }
       let data = Data(text.utf8)
       let update = [kSecValueData as String: data] as CFDictionary
       var status = SecItemUpdate(base as CFDictionary, update)
@@ -92,16 +105,24 @@ import ImageIO
   /// Canceling a document picker returns without changing any notebook.
   func documentPickerWasCancelled(_ controller: UIDocumentPickerViewController) { finish(nil) }
 
-  /// Reads user-selected files off the UI thread.
+  /// 后台队列读取 JSON / JSONL / TXT 文件，并在传过桥接通道前预先剥离超长内嵌 Base64 媒体。
   func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
     guard let url = urls.first else { finish(nil); return }
     DispatchQueue.global(qos: .userInitiated).async {
       let access = url.startAccessingSecurityScopedResource()
       defer { if access { url.stopAccessingSecurityScopedResource() } }
       do {
-        let text = try String(contentsOf: url, encoding: .utf8)
-        DispatchQueue.main.async { self.finish(text) }
-      } catch { DispatchQueue.main.async { self.finish(self.failure("无法读取 UTF-8 JSON 文件。")) } }
+        let raw = try String(contentsOf: url, encoding: .utf8)
+        let cleaned = raw.replacingOccurrences(
+          of: "data:(?:image|audio|video)/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\\r\\n]{64,}",
+          with: "[图片]",
+          options: .regularExpression
+        )
+        let payload: [String: String] = ["name": url.lastPathComponent, "content": cleaned]
+        DispatchQueue.main.async { self.finish(payload) }
+      } catch {
+        DispatchQueue.main.async { self.finish(self.failure("无法读取 UTF-8 导出文件，请确认文件未加密且编码为 UTF-8。")) }
+      }
     }
   }
 
@@ -109,7 +130,6 @@ import ImageIO
   func picker(_ picker: PHPickerViewController, didFinishPicking results: [PHPickerResult]) {
     picker.dismiss(animated: true)
     var images = [FlutterStandardTypedData]()
-    /// 文件提供者的临时 URL 仅在回调内有效，转码后再在主线程推进下一张。
     func loadNext(_ index: Int) {
       guard index < results.count else { finish(images); return }
       results[index].itemProvider.loadFileRepresentation(forTypeIdentifier: UTType.image.identifier) { url, _ in
@@ -140,4 +160,3 @@ import ImageIO
     callback?(value)
   }
 }
-

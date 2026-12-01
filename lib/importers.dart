@@ -90,7 +90,9 @@ List<Conversation> parseExport(
 /// 根据文件名关键字辅助推断导出平台。
 String? _inferPlatformFromName(String? fileName, String? fallback) {
   final lower = str(fileName).toLowerCase();
-  if (lower.contains('moect') || lower.contains('wechat') || lower.contains('微信')) {
+  if (lower.contains('moect') ||
+      lower.contains('wechat') ||
+      lower.contains('微信')) {
     return '微信';
   }
   if (lower.contains('douyin') || lower.contains('抖音')) return '抖音';
@@ -134,7 +136,6 @@ bool _looksLikeJsonLines(String text) {
   try {
     final firstObj = jsonDecode(firstLine);
     if (firstObj is! Map) return false;
-    // 若全文只有一行则是普通单行 JSON；若第二条非空行也是 `{` 开头则是 JSONL。
     for (final line in const LineSplitter().convert(text.substring(nl + 1))) {
       final trimmed = line.trim();
       if (trimmed.isEmpty) continue;
@@ -215,7 +216,6 @@ void _parseJsonObject(
   String? fileName,
   String? fallbackPlatform,
 ) {
-  // 1. 微信 Moect JSON: {"metadata": {...}, "messages": [...], "count": N}
   if (root['metadata'] is Map && root['messages'] is List) {
     final meta = root['metadata'] as Map;
     if (str(meta['application']).toLowerCase().contains('moect') ||
@@ -229,21 +229,24 @@ void _parseJsonObject(
     }
   }
 
-  // 2. ChatLab v0.0.2 JSON (douyin-chat-export 等): {"chatlab": {...}, "meta": {...}, "messages": [...]}
   if (root['chatlab'] is Map) {
     final sessionBlock = root['session'] is Map ? root['session'] as Map : null;
     final meta = root['meta'] is Map
         ? root['meta'] as Map
         : (sessionBlock ?? const {});
     final rawMembers =
-        (root['members'] as List?) ?? (sessionBlock?['members'] as List?) ?? const [];
+        (root['members'] as List?) ??
+        (sessionBlock?['members'] as List?) ??
+        const [];
     final memberNames = <String, String>{
       for (final m in rawMembers)
         if (m is Map && str(m['platformId'] ?? m['id']).isNotEmpty)
           str(m['platformId'] ?? m['id']): str(m['accountName'] ?? m['name']),
     };
     final msgs =
-        (root['messages'] as List?) ?? (sessionBlock?['messages'] as List?) ?? const [];
+        (root['messages'] as List?) ??
+        (sessionBlock?['messages'] as List?) ??
+        const [];
     _consumeChatLab(
       meta,
       memberNames,
@@ -254,13 +257,11 @@ void _parseJsonObject(
     return;
   }
 
-  // 3. 微信 WeFlow JSON: {"session": {...}, "messages": [...]}
   if (root['session'] is Map && root['messages'] is List) {
     _consumeWeFlow(root['session'] as Map, root['messages'] as List, chats);
     return;
   }
 
-  // 4. 抖音 DouyinDataReview JSON: {"chatConversations": [...], "chatMessages": [...]}
   if (root['chatMessages'] is List && root['chatConversations'] is List) {
     _consumeDouyinDataReview(
       root['chatConversations'] as List,
@@ -270,7 +271,6 @@ void _parseJsonObject(
     return;
   }
 
-  // 5. 小红书 / 通用单会话私信导出对象: {"messages" | "items" | "records": [...]}
   final listCandidate = root['messages'] ?? root['items'] ?? root['records'];
   if (listCandidate is List) {
     final platform = _normalizePlatform(
@@ -361,7 +361,6 @@ void _consumeMoect(
     final url = webUrl(extra['url']);
     final desc = str(extra['description']).trim();
 
-    // 合并转发保留内部前几条摘要以便上下文阅读，但标记 authored 为空避免把他人转发当本人陈述。
     var displayBody = rawText;
     String? authored = rawText;
     if (item['forward'] is Map) {
@@ -369,9 +368,8 @@ void _consumeMoect(
       final fwdTitle = str(fwd['title']).isEmpty
           ? '转发的聊天记录'
           : str(fwd['title']);
-      final children = (fwd['messages'] as List?) ??
-          (fwd['preview'] as List?) ??
-          const [];
+      final children =
+          (fwd['messages'] as List?) ?? (fwd['preview'] as List?) ?? const [];
       final previewLines = <String>['【$fwdTitle】'];
       for (final child in children.take(6)) {
         if (child is Map) {
@@ -386,7 +384,6 @@ void _consumeMoect(
       displayBody = displayBody.isEmpty ? desc : '$displayBody\n$desc';
     }
 
-    // Moect 的 quote 是结构化子对象，保留展示引文并让 AI 仅归纳发件人自己写的 rawText。
     var replyRawId = '';
     if (item['quote'] is Map) {
       final q = item['quote'] as Map;
@@ -432,8 +429,8 @@ void _consumeChatLab(
     fallback: fallbackPlatform,
   );
   final rawName = str(meta['name'] ?? meta['title']).trim();
-  // douyin-chat-export 私聊默认命名为“与XXX的对话”，提取纯净昵称作为会话标题。
-  final cleanName = RegExp(r'^与(.+)的对话$').firstMatch(rawName)?.group(1) ??
+  final cleanName =
+      RegExp(r'^与(.+)的对话$').firstMatch(rawName)?.group(1) ??
       (rawName.isEmpty ? '$platform私聊' : rawName);
   final ownerId = str(meta['ownerId']).trim();
   final chatId = str(meta['id'] ?? meta['convId']).isNotEmpty
@@ -446,7 +443,6 @@ void _consumeChatLab(
   );
   if (ownerId.isNotEmpty) c.suggestedMe = ownerId;
 
-  // 建立消息 ID 索引，兼容 douyin-chat-export 中 `srv_<server_id>` 与 `msg_id` 的引用映射。
   final idLookup = <String, String>{};
   for (final item in rawMessages) {
     if (item is Map) {
@@ -460,8 +456,8 @@ void _consumeChatLab(
 
   for (final item in rawMessages) {
     if (item is! Map) continue;
-    String senderId = '';
-    String senderName = '';
+    var senderId = '';
+    var senderName = '';
     if (item['sender'] is Map) {
       final s = item['sender'] as Map;
       senderId = str(s['id'] ?? s['uid']);
@@ -484,7 +480,6 @@ void _consumeChatLab(
     var url = '';
     var isShare = typeVal == 24 || typeVal == 'share';
     String? authored;
-    // 解析 douyin-chat-export 规范化的 "[分享视频] 标题 | @作者 | https://..." 结构。
     if (content.startsWith('[分享视频]') || content.startsWith('[分享商品]')) {
       isShare = true;
       final lines = content.split('\n');
@@ -514,7 +509,8 @@ void _consumeChatLab(
     if (rawReply.isEmpty && item['metadata'] is Map) {
       rawReply = str((item['metadata'] as Map)['replyTo']);
     }
-    final mappedReply = idLookup[rawReply] ??
+    final mappedReply =
+        idLookup[rawReply] ??
         (rawReply.startsWith('srv_') ? rawReply.substring(4) : rawReply);
 
     _addMessage(
@@ -564,7 +560,6 @@ void _consumeWeFlow(
         : '';
     if (m['isSend'] == 1) c.suggestedMe = account;
     final body = str(m['content']);
-    // WeFlow 将他人的引文拼入正文末尾；归纳时只把引用标记前的部分算作本人发言。
     final quoteStart = body.lastIndexOf('[引用 ');
     final authored =
         (m['quotedContent'] != null || m['appMsgKind'] == 'quote') &&
@@ -756,8 +751,8 @@ void _parseStructuredText(
       final url = firstUrl(body);
       _addMessage(
         c,
-        account: curSender!,
-        name: curSender!,
+        account: curSender,
+        name: curSender,
         rawId: null,
         time: curTime,
         body: body,
@@ -850,7 +845,6 @@ bool isNoiseForExtraction(Doc message) {
 }
 
 /// 将大批量聊天记录按连续时间窗（默认间隔 > 90 分钟切幕、每幕最多 50 条或 10KB）划分为连贯对话幕。
-/// 全噪音幕自动跳过，有实质内容的幕保留其中的短应答以维持对话上下文连贯。
 List<List<Doc>> buildSceneWindows(
   List<Doc> orderedMessages, {
   int maxMessages = 50,
@@ -864,7 +858,6 @@ List<List<Doc>> buildSceneWindows(
 
   void flush() {
     if (current.isEmpty) return;
-    // 只有包含至少一条非噪音实质发言的对话幕才送交大模型提取。
     if (current.any((m) => !isNoiseForExtraction(m))) {
       scenes.add(List.unmodifiable(current));
     }
@@ -874,7 +867,6 @@ List<List<Doc>> buildSceneWindows(
   }
 
   for (final m in orderedMessages) {
-    // 过滤纯图片/纯系统占位，避免在长对话幕中占据无意义的上下文窗口。
     final text = str(m['authored'] ?? m['text']).trim();
     if (_purePlaceholder.hasMatch(text)) continue;
 

@@ -20,7 +20,24 @@ enum ProfileSection {
   profile(
     '个人简介',
     SectionLayout.kv,
-    ['姓名', '昵称', '电话', '住址', '社交账号', '性格', '星座或MBTI', '出生与属相', '老家', '身高体重', '穿戴尺码', '手机设备', '工作职业', '大学专业', '会的技能', '密码备忘'],
+    [
+      '姓名',
+      '昵称',
+      '电话',
+      '住址',
+      '社交账号',
+      '性格',
+      '星座或MBTI',
+      '出生与属相',
+      '老家',
+      '身高体重',
+      '穿戴尺码',
+      '手机设备',
+      '工作职业',
+      '大学专业',
+      '会的技能',
+      '密码备忘',
+    ],
   ),
   likes(
     '喜好',
@@ -78,7 +95,7 @@ enum ProfileSection {
   final SectionLayout layout;
   final List<String> suggestedSlots;
 
-  /// 按持久化键名解析板块，未知旧键安全回退到个人简介或喜好。
+  /// 按持久化键名或显示标题解析板块。
   static ProfileSection? byKey(Object? raw) {
     final name = str(raw).trim();
     for (final s in values) {
@@ -137,11 +154,12 @@ ProfileSection resolveSection({
   if (topic == topics[2]) return ProfileSection.wishes;
   if (topic == topics[3]) return ProfileSection.todos;
   if (topic == topics[1]) {
-    // 旧版「喜好与忌口」合并在一起，按否定语义拆分进「不喜欢」或「雷点」。
     if (RegExp(r'雷点|禁忌|红线|绝不能|千万别').hasMatch(combined)) {
       return ProfileSection.taboos;
     }
-    if (RegExp(r'不吃|不喜欢|不爱|讨厌|忌口|过敏|不耐受|不能吃|怕腥|受不了').hasMatch(combined)) {
+    if (RegExp(
+      r'不吃|不喜欢|不爱|讨厌|忌口|过敏|不耐受|不能吃|怕腥|受不了',
+    ).hasMatch(combined)) {
       return ProfileSection.dislikes;
     }
     return ProfileSection.likes;
@@ -232,7 +250,6 @@ String timeValue(Object? value, {int defaultOffsetHours = 8}) {
       return '';
     }
   }
-  // 标准化如 "2026/10/30 10:10:00" 或 "2026-10-30 10:10" 的导出时间格式。
   var normalized = raw.replaceAll('/', '-');
   if (RegExp(r'^\d{4}-\d{1,2}-\d{1,2}\s+\d{1,2}:\d{2}(?::\d{2})?$').hasMatch(
     normalized,

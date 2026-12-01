@@ -1,8 +1,8 @@
 part of 'journal.dart';
 
-const _upgradeMarker = 'memoryRulesV2';
+const _upgradeMarker = 'memoryRulesV3';
 
-/// 打开旧库与恢复 v1 备份使用相同的本地整理，不请求模型或改动聊天原话。
+/// 打开旧版 v1 / v2 数据库时，在本机将旧 6 分类记忆无损升级并映射至新版活文档板块。
 ({List<Change> writes, List<Change> removals}) _legacyUpgrade(Journal j) {
   final writes = <Change>[
     change('', 'setting', {'id': _upgradeMarker}),
@@ -13,15 +13,47 @@ const _upgradeMarker = 'memoryRulesV2';
     final groups = <(String, String, String, String), List<Doc>>{};
     final redirect = <String, String?>{};
     for (final f in j.rows(who, 'memory')) {
-      if (f['kind'] != null || f['topic'] == topics.last || f['slot'] == '手记') {
+      if (f['topic'] == topics.last || f['section'] == ProfileSection.shares.name) {
+        if (f['section'] == null) {
+          writes.add(
+            change(who, 'memory', {...f, 'section': ProfileSection.shares.name}),
+          );
+        }
+        continue;
+      }
+      if (f['slot'] == '手记' || f['manual'] == true) {
+        final sec = sectionOf(f);
+        writes.add(
+          change(who, 'memory', {
+            ...f,
+            'section': sec.name,
+            if (sec.layout == SectionLayout.checklist && f['done'] == null)
+              'done': false,
+          }),
+        );
         continue;
       }
       final message = j._latest(who, f);
       final fields = memoryFields(f, message);
+      final sec = sectionOf(fields);
+
+      // 已经包含 v2/v3 完整分类字段的条目只需补齐 section 标识。
+      if (f['kind'] != null) {
+        writes.add(
+          change(who, 'memory', {
+            ...fields,
+            ...f,
+            'section': f['section'] ?? sec.name,
+            if (sec.layout == SectionLayout.checklist && f['done'] == null)
+              'done': false,
+          }),
+        );
+        continue;
+      }
+
       final locked =
           f['locked'] == true || ['past', 'ignored'].contains(f['status']);
       if (locked && (f['status'] != 'saved' || fields['kind'] != 'fact')) {
-        // 给既有决定补上匹配身份，原摘要、所选证据和锁定状态全部保留。
         writes.add(change(who, 'memory', {...fields, ...f}));
         continue;
       }
@@ -34,7 +66,6 @@ const _upgradeMarker = 'memoryRulesV2';
       if (isHealthMemory(updated) ||
           f['topic'] == topics[4] &&
               RegExp(r'健康|病情|身体|症状|经期').hasMatch(str(f['slot']))) {
-        // 旧版本没记录哪句话说明发病日期；已有来源不足以重建事件边界。
         writes.add(change(who, 'memory', updated));
         continue;
       }
@@ -45,14 +76,13 @@ const _upgradeMarker = 'memoryRulesV2';
       }
       final key = (
         str(f['speaker']),
-        str(f['topic']),
+        str(fields['section']),
         str(fields['item']),
         str(fields['meaning']),
       );
       (groups[key] ??= []).add(updated);
     }
     for (final group in groups.values) {
-      // 人工采用或修订过的条目优先作为目标，多个独立的人工决定分别保留。
       final locked = group.where((f) => f['locked'] == true).toList();
       if (locked.length > 1 || locked.length == group.length) {
         writes.addAll(group.map((f) => change(who, 'memory', f)));
@@ -68,6 +98,7 @@ const _upgradeMarker = 'memoryRulesV2';
         (a, b) =>
             compareEvidence(j._latest(who, a), j._latest(who, b)) >= 0 ? a : b,
       );
+      final latestMsgId = str(j._latest(who, latest)['id']);
       writes.add(
         change(who, 'memory', {
           ...keep,
@@ -75,7 +106,7 @@ const _upgradeMarker = 'memoryRulesV2';
               ? keep['summary']
               : latest['summary'],
           if (keep['locked'] == true) 'reviewedSources': keep['sources'],
-          'sources': [j._latest(who, latest)['id']],
+          'sources': [if (latestMsgId.isNotEmpty) latestMsgId],
           'direct': true,
         }),
       );
@@ -89,7 +120,7 @@ const _upgradeMarker = 'memoryRulesV2';
   return (writes: writes, removals: removals);
 }
 
-/// 合并或清理记忆时，同一事务更新回复草稿中的勾选，保留其他输入。
+/// 合并或清理记忆时，同一事务更新回复草稿中的勾选，避免残留悬空 ID。
 Iterable<Change> _remapDrafts(
   Journal j,
   String who,
@@ -97,7 +128,9 @@ Iterable<Change> _remapDrafts(
 ) sync* {
   if (redirect.isEmpty) return;
   for (final draft in j.rows(who, 'draft')) {
-    final ids = (draft['memories'] as List).cast<String>();
+    final rawList = draft['memories'];
+    if (rawList is! List) continue;
+    final ids = rawList.cast<String>();
     if (!ids.any(redirect.containsKey)) continue;
     final mapped = ids.map(
       (id) => redirect.containsKey(id) ? redirect[id] : id,

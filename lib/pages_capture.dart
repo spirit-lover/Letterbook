@@ -1,11 +1,10 @@
 part of 'app.dart';
 
-/// 截图是新草稿的入口；识别结果可以逐条校对后再入册。
+/// 记一条：支持「聊天截图逐张识别校对」与「直接手写记入档案」双通道。
 class CapturePage extends StatefulWidget {
   const CapturePage(this.who, {super.key});
   final String who;
 
-  /// 当前页暂存待识别截图和已校对的气泡。
   @override
   State<CapturePage> createState() => _CaptureState();
 }
@@ -13,14 +12,28 @@ class CapturePage extends StatefulWidget {
 enum _CaptureTask { picking, recognizing, saving }
 
 class _CaptureState extends State<CapturePage> {
+  bool directNoteMode = false;
   String platform = '微信';
-  String? topic;
+  String? manualSection;
+  bool autoExtractOnSave = false;
   _CaptureTask? task;
   String scanLabel = '';
   final images = <Uint8List>[];
   final lines = <({String speaker, String text})>[];
 
-  /// 可以一次多选或分多次追加；取消系统选图不会改变草稿。
+  // 手写直录表单控制器。
+  ProfileSection noteSection = ProfileSection.profile;
+  final slotCtrl = TextEditingController();
+  final summaryCtrl = TextEditingController();
+
+  @override
+  void dispose() {
+    slotCtrl.dispose();
+    summaryCtrl.dispose();
+    super.dispose();
+  }
+
+  /// 选择单张或多张聊天截图，支持分次追加。
   Future<void> addImages() async {
     if (task != null) return;
     setState(() => task = _CaptureTask.picking);
@@ -32,7 +45,7 @@ class _CaptureState extends State<CapturePage> {
     }
   }
 
-  /// 确认后逐图识别。已成功的图片出队，失败时重试只处理剩余图片。
+  /// 按顺序逐张调用截图识别模型，失败时保留已成功的气泡并可对剩余图片重试。
   Future<void> scan() async {
     if (task != null || images.isEmpty) return;
     final total = images.length;
@@ -52,7 +65,7 @@ class _CaptureState extends State<CapturePage> {
       if (!await confirm(
             context,
             '识别 $total 张截图？',
-            '将按顺序发给 $host 的 ${config['model']}，每张调用一次。识别后可以逐条校对。',
+            '将按顺序发给 $host 的 ${config['model']}，每张调用一次。识别后可逐条校对。',
             yes: '识别对话',
           ) ||
           !mounted) {
@@ -89,7 +102,7 @@ class _CaptureState extends State<CapturePage> {
     }
   }
 
-  /// 只允许在已有识别结果上修订或补录，取消编辑保留原行和顺序。
+  /// 校对单条识别结果：支持修改文字、翻转说话人、在下方补录或移除。
   Future<void> editLine(int i) async {
     final row = lines[i];
     final action = await choose(context, '校对这条原话', {
@@ -126,7 +139,6 @@ class _CaptureState extends State<CapturePage> {
     });
   }
 
-  /// 批量移除只影响当前识别结果；清空后须再次识别才能补录。
   Future<void> clearAll() async {
     if (await confirm(
           context,
@@ -135,14 +147,12 @@ class _CaptureState extends State<CapturePage> {
           yes: '全部移除',
         ) &&
         mounted) {
-      setState(() {
-        lines.clear();
-      });
+      setState(lines.clear);
     }
   }
 
-  /// 已校对消息一次入库，保存失败后仍可继续处理当前草稿。
-  Future<void> save(Journal j) async {
+  /// 保存已校对的截图原话，并可选择立即跳转分幕整理入档。
+  Future<void> saveScreenshots(Journal j) async {
     if (task != null || lines.isEmpty) return;
     if (images.isNotEmpty &&
         (!await confirm(
@@ -156,109 +166,224 @@ class _CaptureState extends State<CapturePage> {
     }
     setState(() => task = _CaptureTask.saving);
     try {
-      final messages = <Doc>[];
-      for (final row in lines) {
-        final url = firstUrl(row.text);
-        messages.add(manualMessage(platform, row.speaker, row.text, url: url));
+      final messages = <Doc>[
+        for (final row in lines)
+          manualMessage(
+            platform,
+            row.speaker,
+            row.text,
+            url: firstUrl(row.text),
+          ),
+      ];
+      await j.importMessages(
+        widget.who,
+        messages,
+        manualTopic: manualSection,
+      );
+      if (!mounted) return;
+      if (autoExtractOnSave && manualSection == null) {
+        await Navigator.of(context).pushReplacement(
+          CupertinoPageRoute(
+            builder: (_) => OrganizePage(
+              widget.who,
+              importIds: messages.map((m) => str(m['id'])).toSet(),
+            ),
+          ),
+        );
+      } else {
+        Navigator.pop(context);
       }
-      await j.importMessages(widget.who, messages, manualTopic: topic);
-      if (mounted) Navigator.pop(context);
     } finally {
       if (mounted) setState(() => task = null);
     }
   }
 
-  /// 空白草稿只显示平台和图片入口；编辑、补录、分类和保存依赖识别结果。
+  /// 保存手写档案条目。
+  Future<void> saveDirectNote(Journal j) async {
+    final text = summaryCtrl.text.trim();
+    if (text.isEmpty) throw const FormatException('请填写要记录的档案内容。');
+    await j.upsertMemory(
+      widget.who,
+      section: noteSection,
+      slot: slotCtrl.text.trim(),
+      summary: text,
+    );
+    if (mounted) Navigator.pop(context);
+  }
+
   @override
   Widget build(BuildContext c) {
     final j = Shelf.of(c), idle = task == null;
+    final personName = str(j.get('', 'person', widget.who)?['name']);
     return sheet(c, '记一条', [
-      heading(c, '来自哪里'),
-      CupertinoSlidingSegmentedControl<String>(
-        groupValue: platform,
-        children: {
-          for (final p in platforms)
-            p: Padding(padding: const EdgeInsets.all(7), child: Text(p)),
+      CupertinoSlidingSegmentedControl<bool>(
+        groupValue: directNoteMode,
+        children: const {
+          false: Padding(padding: EdgeInsets.all(7), child: Text('聊天截图识别')),
+          true: Padding(padding: EdgeInsets.all(7), child: Text('手写记入档案')),
         },
-        onValueChanged: (p) {
-          if (idle && p != null) setState(() => platform = p);
+        onValueChanged: (v) {
+          if (idle && v != null) setState(() => directNoteMode = v);
         },
       ),
-      heading(c, '聊天截图'),
-      if (images.isNotEmpty)
-        screenshotStrip(
-          c,
-          images,
-          idle ? (i) => setState(() => images.removeAt(i)) : null,
-        ),
-      act(
-        task == _CaptureTask.picking
-            ? '正在读取截图…'
-            : images.isEmpty
-            ? '选择聊天截图'
-            : '继续添加截图',
-        idle ? () => guard(c, addImages) : null,
-        icon: CupertinoIcons.photo,
-        loading: task == _CaptureTask.picking,
-      ),
-      if (images.isNotEmpty || task == _CaptureTask.recognizing)
-        primary(
-          task == _CaptureTask.recognizing
-              ? scanLabel
-              : '识别 ${images.length} 张截图',
-          idle ? () => guard(c, scan) : null,
-          loading: task == _CaptureTask.recognizing,
-        ),
-      if (lines.isNotEmpty) ...[
-        Row(
-          children: [
-            Expanded(child: heading(c, '原话 · ${lines.length}')),
-            act('全部移除', idle ? clearAll : null),
-          ],
-        ),
-        txt(c, '点一条原话可修改、删除或在下方补录。', size: 14, tone: muted),
-        for (var i = 0; i < lines.length; i++)
-          line(
-            c,
-            lines[i].text,
-            '${lines[i].speaker}说的',
-            tap: idle ? () => editLine(i) : null,
-          ),
+      if (directNoteMode) ...[
+        heading(c, '记入哪个板块'),
         line(
           c,
-          topic ?? '只保存原话',
-          '可指定分类直接入册',
-          tap: idle
-              ? () async {
-                  final v = await choose(c, '保存位置', {
-                    'none': '只保存原话',
-                    for (final t in topics.take(5)) t: t,
-                  });
-                  if (mounted && v != null) {
-                    setState(() => topic = v == 'none' ? null : v);
-                  }
-                }
-              : null,
+          noteSection.title,
+          '点击切换档案板块',
+          tap: () async {
+            final picked = await choose(c, '选择所属板块', {
+              for (final s in extractableSections) s.name: s.title,
+            });
+            if (picked != null && mounted) {
+              setState(
+                () => noteSection = ProfileSection.values.byName(picked),
+              );
+            }
+          },
         ),
+        if (noteSection.layout != SectionLayout.checklist) ...[
+          heading(c, '维度名称'),
+          field(
+            c,
+            slotCtrl,
+            '例如：${noteSection.suggestedSlots.take(3).join('、')}',
+          ),
+          const SizedBox(height: 8),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final s in noteSection.suggestedSlots.take(8))
+                CupertinoButton(
+                  padding: const EdgeInsets.symmetric(
+                    horizontal: 9,
+                    vertical: 4,
+                  ),
+                  minimumSize: Size.zero,
+                  color: col(c, panel),
+                  borderRadius: BorderRadius.circular(14),
+                  onPressed: () => setState(() => slotCtrl.text = s),
+                  child: txt(c, s, size: 13, tone: muted),
+                ),
+            ],
+          ),
+        ],
+        heading(c, '具体内容'),
+        field(c, summaryCtrl, '写下她的喜好、忌口、雷点或需要改进的细节…', lines: 4),
         const SizedBox(height: 20),
-        primary(
-          task == _CaptureTask.saving
-              ? '正在保存…'
-              : '保存到${j.get('', 'person', widget.who)?['name']}的手帐',
-          idle ? () => guard(c, () => save(j)) : null,
-          loading: task == _CaptureTask.saving,
+        primary('保存到$personName的档案', () => guard(c, () => saveDirectNote(j))),
+      ] else ...[
+        heading(c, '来自哪里'),
+        CupertinoSlidingSegmentedControl<String>(
+          groupValue: platform,
+          children: {
+            for (final p in platforms)
+              p: Padding(padding: const EdgeInsets.all(7), child: Text(p)),
+          },
+          onValueChanged: (p) {
+            if (idle && p != null) setState(() => platform = p);
+          },
         ),
+        heading(c, '聊天截图'),
+        if (images.isNotEmpty)
+          screenshotStrip(
+            c,
+            images,
+            idle ? (i) => setState(() => images.removeAt(i)) : null,
+          ),
+        act(
+          task == _CaptureTask.picking
+              ? '正在读取截图…'
+              : images.isEmpty
+              ? '选择聊天截图'
+              : '继续添加截图',
+          idle ? () => guard(c, addImages) : null,
+          icon: CupertinoIcons.photo,
+          loading: task == _CaptureTask.picking,
+        ),
+        if (images.isNotEmpty || task == _CaptureTask.recognizing)
+          primary(
+            task == _CaptureTask.recognizing
+                ? scanLabel
+                : '识别 ${images.length} 张截图',
+            idle ? () => guard(c, scan) : null,
+            loading: task == _CaptureTask.recognizing,
+          ),
+        if (lines.isNotEmpty) ...[
+          Row(
+            children: [
+              Expanded(child: heading(c, '原话 · ${lines.length}')),
+              act('全部移除', idle ? clearAll : null),
+            ],
+          ),
+          txt(c, '点一条原话可修改、切换说话人、在下方补录或移除。', size: 14, tone: muted),
+          for (var i = 0; i < lines.length; i++)
+            line(
+              c,
+              lines[i].text,
+              '${lines[i].speaker}说的',
+              tap: idle ? () => editLine(i) : null,
+            ),
+          line(
+            c,
+            manualSection == null
+                ? '只保存原话'
+                : (ProfileSection.byKey(manualSection)?.title ??
+                      manualSection!),
+            '或指定档案板块直接入册',
+            tap: idle
+                ? () async {
+                    final v = await choose(c, '保存位置', {
+                      'none': '只保存原话',
+                      for (final s in extractableSections) s.name: s.title,
+                    });
+                    if (mounted && v != null) {
+                      setState(() => manualSection = v == 'none' ? null : v);
+                    }
+                  }
+                : null,
+          ),
+          if (manualSection == null)
+            line(
+              c,
+              '保存后进入 AI 提炼',
+              autoExtractOnSave ? '已开启：保存后自动跳转提炼入档' : '关闭：先只存原话',
+              end: CupertinoSwitch(
+                value: autoExtractOnSave,
+                onChanged: idle
+                    ? (v) => setState(() => autoExtractOnSave = v)
+                    : null,
+              ),
+              tap: idle
+                  ? () =>
+                        setState(() => autoExtractOnSave = !autoExtractOnSave)
+                  : null,
+            ),
+          const SizedBox(height: 20),
+          primary(
+            task == _CaptureTask.saving
+                ? '正在保存…'
+                : '保存到$personName的手帐',
+            idle ? () => guard(c, () => saveScreenshots(j)) : null,
+            loading: task == _CaptureTask.saving,
+          ),
+        ],
       ],
     ]);
   }
 }
 
-/// 两步导入先选会话，再核对本人账号、原话和引用。
+/// 跨 isolate 解析入参，包含文件文本与文件名提示。
+List<Conversation> _parseInBackground((String, String?) args) =>
+    parseExport(args.$1, fileName: args.$2);
+
+/// 多平台大批量历史聊天记录导入向导（适配微信 Moect/WeFlow、抖音 ChatLab/DouyinDataReview、小红书 JSON/TXT）。
 class ImportPage extends StatefulWidget {
   const ImportPage(this.who, {super.key});
   final String who;
 
-  /// 暂存预览，用户确认前不写入。
   @override
   State<ImportPage> createState() => _ImportState();
 }
@@ -267,21 +392,30 @@ class _ImportState extends State<ImportPage> {
   List<Conversation> chats = [];
   Conversation? chat;
   String? self;
+  String fileName = '';
   String dateRange = '日期未知';
+  int existingCount = 0;
+  bool showGuide = false;
   bool hasShare = false, hasPlainMessage = false;
   bool loading = false, committing = false;
   Map<String, String> links = {};
 
-  /// 采用已确认过的账号映射，并一次性缓存日期区间与分享标志，避免大文件重绘时反复排序。
+  /// 选中一段会话后计算日期跨度与本地已存在条数预览，自动匹配本人身份。
   void pick(Journal j, Conversation v) {
     String? earliest, latest;
-    var share = false, plain = false;
+    var share = false, plain = false, dup = 0;
+    final mapped = j.get('', 'mapping', v.key);
+    final targetWho = str(mapped?['person']).isEmpty
+        ? widget.who
+        : str(mapped?['person']);
+
     for (final m in v.messages) {
       final t = str(m['time']);
       if (t.isNotEmpty) {
         if (earliest == null || t.compareTo(earliest) < 0) earliest = t;
         if (latest == null || t.compareTo(latest) > 0) latest = t;
       }
+      if (j.get(targetWho, 'message', str(m['id'])) != null) dup++;
       if (m['share'] == true) {
         share = true;
       } else {
@@ -291,7 +425,8 @@ class _ImportState extends State<ImportPage> {
     setState(() {
       chat = v;
       links = {};
-      self = j.get('', 'mapping', v.key)?['self'] ?? v.suggestedMe;
+      existingCount = dup;
+      self = str(mapped?['self']).isNotEmpty ? mapped!['self'] : v.suggestedMe;
       dateRange = earliest == null
           ? '日期未知'
           : '${dateLabel(earliest)} — ${dateLabel(latest)}';
@@ -300,49 +435,61 @@ class _ImportState extends State<ImportPage> {
     });
   }
 
-  /// 文件读取和解析离开 UI 线程，避免长对话阻塞触控。
+  /// 选择并异步解析聊天记录导出文件。
   Future<void> read(Journal j) async {
     setState(() => loading = true);
     try {
-      String? input;
+      ({String name, String content})? picked;
       if (demo) {
-        input = jsonEncode({
-          'session': {
-            'accountId': 'sample',
-            'type': '私聊',
-            'displayName': '演示好友',
-          },
-          'messages': [
-            {
-              'senderUsername': 'self',
-              'senderDisplayName': '我',
-              'isSend': 1,
-              'content': '周五我来订位。',
-              'createTime': 1792200000,
-            },
-            {
-              'senderUsername': 'sample',
-              'senderDisplayName': '演示好友',
-              'isSend': 0,
-              'content': '我喜欢桂花乌龙。',
-              'createTime': 1792200100,
-            },
-          ],
-        });
+        picked = (
+          name: '楠宝_moect.jsonl',
+          content: [
+            jsonEncode({
+              'metadata': {
+                'application': 'Moect',
+                'session': 'wxid_demo',
+                'name': '演示好友',
+              },
+            }),
+            jsonEncode({
+              'server_id': '1001',
+              'create_time': 1792200000,
+              'sender': '我',
+              'sender_wxid': 'wxid_me',
+              'is_sender': true,
+              'text': '周五我来订位。',
+              'kind': 'text',
+            }),
+            jsonEncode({
+              'server_id': '1002',
+              'create_time': 1792200100,
+              'sender': '演示好友',
+              'sender_wxid': 'wxid_demo',
+              'is_sender': false,
+              'text': '我喜欢桂花乌龙，不要香菜哦。',
+              'kind': 'text',
+            }),
+          ].join('\n'),
+        );
       } else {
-        input = await native.invokeMethod<String>('pickJSON');
+        picked = await pickChatExportFile();
       }
-      if (input == null) return;
-      final result = await compute(parseExport, input);
+      if (picked == null) return;
+      final result = kIsWeb
+          ? parseExport(picked.content, fileName: picked.name)
+          : await compute(_parseInBackground, (picked.content, picked.name));
       if (!mounted) return;
-      setState(() => chats = result);
+      setState(() {
+        fileName = picked!.name;
+        chats = result;
+      });
       pick(j, result.first);
     } finally {
       if (mounted) setState(() => loading = false);
     }
   }
 
-  /// 选中一条留言后，可以人工关联同会话内的分享卡片。
+  /// 手动补充留言与分享卡片的引用关联。
   Future<void> link(Conversation v) async {
     final msgs = v.messages.where((m) => m['share'] != true).toList(),
         shares = v.messages.where((m) => m['share'] == true).toList();
@@ -352,9 +499,9 @@ class _ImportState extends State<ImportPage> {
     if (b != null && mounted) setState(() => links[a['id']] = b['id']);
   }
 
-  /// 把用户确认的账号映射和消息一起提交，绑定冲突不会写入错误档案。
+  /// 提交幂等去重入库，完成后直接引导进入分幕整理。
   Future<void> commit(Journal j, Conversation v) async {
-    if (self == null) throw const FormatException('请先确认哪个账号是你。');
+    if (self == null) throw const FormatException('请先确认哪个账号是你本人。');
     final mapped = j.get('', 'mapping', v.key),
         target = str(mapped?['person']).isEmpty
             ? widget.who
@@ -379,96 +526,146 @@ class _ImportState extends State<ImportPage> {
       if (mounted) setState(() => committing = false);
     }
     if (!mounted) return;
+    final unorgCount = j.unorganizedMessages(target).length;
     final go = await confirm(
       context,
-      '已导入 $added 条原话',
-      '${rows.length - added} 条已存在。现在可选择要发给模型的片段。',
-      yes: '整理到手帐',
+      '成功导入 $added 条新原话',
+      '已自动跳过 ${rows.length - added} 条重复消息。当前共有 $unorgCount 条未整理原话，是否立即按对话幕提炼到档案？',
+      yes: '去分幕整理',
     );
     if (!mounted) return;
     if (go) {
       await Navigator.of(context).pushReplacement(
-        CupertinoPageRoute(
-          builder: (_) => OrganizePage(
-            target,
-            importIds: rows.map((m) => m['id'] as String).toSet(),
-          ),
-        ),
+        CupertinoPageRoute(builder: (_) => OrganizePage(target)),
       );
     } else {
       Navigator.pop(context);
     }
   }
 
-  /// 显示选中的双人会话及样例；多个会话不会混入同一本手帐。
   @override
   Widget build(BuildContext c) {
     final j = Shelf.of(c), v = chat;
     final assigned = v == null
         ? ''
         : str(j.get('', 'mapping', v.key)?['person']);
-    return sheet(c, '导入历史', [
-      txt(c, '选择聊天导出文件', size: 25, weight: FontWeight.bold),
+    final newEstimate = v == null ? 0 : (v.messages.length - existingCount);
+
+    return sheet(c, '导入历史聊天', [
+      txt(c, '批量导入微信 / 抖音 / 小红书记录', size: 24, weight: FontWeight.bold),
       const SizedBox(height: 8),
-      txt(c, '支持 WeFlow 普通 JSON 和 DouyinDataReview 好友聊天 JSON。', tone: muted),
-      const SizedBox(height: 18),
+      txt(
+        c,
+        '支持重复或增量导入自动去重；大体积导出文件中的内嵌图片会自动清理压缩，保留全部文字、引用回复、合并转发与分享链接。',
+        size: 14,
+        tone: muted,
+      ),
+      line(
+        c,
+        '查看三平台推荐导出方式',
+        showGuide ? '点击收起说明' : '微信 Moect · 抖音 ChatLab · 小红书 JSON/TXT',
+        end: Icon(
+          showGuide ? CupertinoIcons.chevron_up : CupertinoIcons.chevron_down,
+          size: 14,
+          color: col(c, muted),
+        ),
+        tap: () => setState(() => showGuide = !showGuide),
+      ),
+      if (showGuide)
+        paperCard(
+          c,
+          Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              txt(c, '1. 微信（推荐 Moect）', size: 15, weight: FontWeight.w600, tone: rust),
+              txt(c, '电脑登录微信 4.x 后打开 Moect，选择与她的单人私聊，格式选 JSONL（几万条长记录首选）或 JSON，勾选快速导出跳过音视频资源即可；同时兼容旧版 WeFlow JSON。', size: 14, tone: muted),
+              const SizedBox(height: 10),
+              txt(c, '2. 抖音（推荐 douyin-chat-export）', size: 15, weight: FontWeight.w600, tone: rust),
+              txt(c, '导出为 ChatLab 标准格式的 .jsonl 或 .json 文件；同时兼容 DouyinDataReview 好友聊天导出。', size: 14, tone: muted),
+              const SizedBox(height: 10),
+              txt(c, '3. 小红书', size: 15, weight: FontWeight.w600, tone: rust),
+              txt(c, '支持网页版私信导出脚本生成的 JSON 或带时间戳的 TXT 文本文件；少量日常对话也可用「记一条」识别长截图。', size: 14, tone: muted),
+            ],
+          ),
+        ),
+      const SizedBox(height: 16),
       primary(
         loading
-            ? '正在读取…'
+            ? '正在解析聊天记录…'
             : demo
-            ? '载入虚构示例文件'
-            : '从「文件」选择 JSON',
+            ? '载入 Moect 演示导出文件'
+            : '选择导出文件（.jsonl / .json / .txt）',
         loading || committing ? null : () => guard(c, () => read(j)),
         loading: loading,
       ),
       if (v != null) ...[
-        heading(c, '确认会话'),
-        line(
+        heading(c, '核对导入信息'),
+        paperCard(
           c,
-          v.name,
-          '${v.platform} · ${v.messages.length} 条原话',
-          tap: chats.length < 2
-              ? null
-              : () async {
-                  final id = await choose(c, '选择会话', {
-                    for (final x in chats) x.chat: x.name,
+          Column(
+            children: [
+              line(
+                c,
+                v.name,
+                '${v.platform}${v.sourceFormat.isNotEmpty ? ' (${v.sourceFormat})' : ''} · 共 ${v.messages.length} 条（预计新增 $newEstimate 条）',
+                tap: chats.length < 2
+                    ? null
+                    : () async {
+                        final id = await choose(c, '选择要导入的单聊会话', {
+                          for (final x in chats)
+                            x.chat: '${x.name}（${x.messages.length} 条）',
+                        });
+                        if (id != null && mounted) {
+                          pick(j, chats.firstWhere((x) => x.chat == id));
+                        }
+                      },
+              ),
+              line(
+                c,
+                '归入档案：${j.get('', 'person', assigned.isEmpty ? widget.who : assigned)?['name']}',
+                dateRange,
+              ),
+              line(
+                c,
+                self == null
+                    ? '点击选择哪个账号是你本人'
+                    : '本人账号：${v.accounts[self] ?? '未在片段发言的本人'}',
+                '对方发言将自动标记为“她”',
+                tap: () async {
+                  final id = await choose(c, '哪个账号是你本人？', {
+                    for (final a in v.accounts.entries)
+                      a.key: '${a.value}（${a.key}）',
+                    if (v.accounts.length == 1) '@absent': '我没有在这段对话里发言',
                   });
-                  if (id != null && mounted) {
-                    pick(j, chats.firstWhere((x) => x.chat == id));
-                  }
+                  if (id != null && mounted) setState(() => self = id);
                 },
+              ),
+            ],
+          ),
+          padding: const EdgeInsets.symmetric(horizontal: 12),
         ),
-        line(
-          c,
-          '归入 ${j.get('', 'person', assigned.isEmpty ? widget.who : assigned)?['name']}',
-          dateRange,
-        ),
-        line(
-          c,
-          self == null ? '哪个账号是我？' : '我 · ${v.accounts[self] ?? '未出现在本段的本人'}',
-          '确认双方身份后导入',
-          tap: () async {
-            final id = await choose(c, '哪个账号是我？', {
-              for (final a in v.accounts.entries) a.key: '${a.value}（${a.key}）',
-              if (v.accounts.length == 1) '@absent': '我没有出现在这段对话里',
-            });
-            if (id != null && mounted) setState(() => self = id);
-          },
-        ),
-        heading(c, '样例原话'),
+        heading(c, '原话预览（前 4 条）'),
         for (final m in v.messages.take(4))
           line(
             c,
-            m['text'],
-            '${v.accounts[m['account']]} · ${dateLabel(m['time'])}',
+            str(m['text']),
+            '${v.accounts[m['account']]} · ${dateTimeLabel(m['time'])}',
           ),
         if (v.skipped > 0)
-          txt(c, '跳过 ${v.skipped} 条系统消息或缺少必要字段的记录。', tone: muted, size: 14),
+          Padding(
+            padding: const EdgeInsets.only(top: 6),
+            child: txt(
+              c,
+              '已自动过滤 ${v.skipped} 条纯系统通知或空记录。',
+              tone: muted,
+              size: 13,
+            ),
+          ),
         if (hasShare && hasPlainMessage)
-          act('关联分享与留言（${links.length}）', () => link(v)),
+          act('手动关联分享与留言（${links.length}）', () => link(v)),
         const SizedBox(height: 18),
         primary(
-          committing ? '正在导入…' : '确认导入',
+          committing ? '正在写入本地数据库…' : '确认导入这批记录',
           self == null || loading || committing
               ? null
               : () => guard(c, () => commit(j, v)),
@@ -479,13 +676,12 @@ class _ImportState extends State<ImportPage> {
   }
 }
 
-/// 通过搜索从当前会话中选择一条来源记录。
+/// 搜索选择单条消息（用于手动关联分享卡片与留言）。
 class MessagePicker extends StatefulWidget {
   const MessagePicker(this.title, this.items, {super.key});
   final String title;
   final List<Doc> items;
 
-  /// 保留搜索条件。
   @override
   State<MessagePicker> createState() => _PickerState();
 }
@@ -493,7 +689,6 @@ class MessagePicker extends StatefulWidget {
 class _PickerState extends State<MessagePicker> {
   String q = '';
 
-  /// 逐行懒加载匹配结果，统一不区分大小写并在滑动时收起键盘。
   @override
   Widget build(BuildContext c) {
     final needle = q.trim().toLowerCase();
@@ -538,312 +733,317 @@ class _PickerState extends State<MessagePicker> {
   }
 }
 
-/// 整理前核对待发送的原话，再按模型可接受的大小分批处理。
+/// 整理范围模式：增量未整理、按时间跨度或精细手动挑选。
+enum _OrganizeScope { unorganized, recentDays, manual }
+
+/// 通用分幕整理控制台：本地过滤寒暄噪音 -> 时间窗分幕 -> 任意已配置文本模型断点续传提取。
 class OrganizePage extends StatefulWidget {
   const OrganizePage(this.who, {this.initial, this.importIds, super.key});
   final String who;
   final String? initial;
   final Set<String>? importIds;
 
-  /// 可从详情以单句为初选，也可选整次导入。
   @override
   State<OrganizePage> createState() => _OrganizeState();
 }
 
-class _OrganizeState extends State<OrganizePage> with WidgetsBindingObserver {
+class _OrganizeState extends State<OrganizePage> {
   final _scroll = ScrollController();
-  late Set<String> ids = widget.initial == null ? {} : {widget.initial!};
-  bool busy = false;
-  String progress = '';
+  late _OrganizeScope scope =
+      widget.initial != null || widget.importIds != null
+      ? _OrganizeScope.manual
+      : _OrganizeScope.unorganized;
+  int recentDays = 30;
+  late Set<String> manualIds = widget.initial != null
+      ? {widget.initial!}
+      : (widget.importIds != null ? {...widget.importIds!} : <String>{});
   String q = '';
 
-  Timer? poll;
-  bool initialized = false, foreground = true, advancing = false;
+  bool initialized = false, runningLoop = false, disposedFlag = false;
   String? issue;
+  Doc? loadedConfig;
   late Journal journal;
 
-  /// 监听前后台切换；已被 OpenAI 受理的任务无需手机保持运行。
   @override
   void initState() {
     super.initState();
-    WidgetsBinding.instance.addObserver(this);
+    _refreshModelConfig();
   }
 
-  /// 只在打开页面时接回一次，后续数据库通知仅用于刷新真实进度。
+  Future<void> _refreshModelConfig() async {
+    try {
+      final cfg = await readConfig(ModelFeature.batch);
+      if (mounted) setState(() => loadedConfig = cfg);
+    } catch (_) {}
+  }
+
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
     journal = Shelf.of(context);
     if (initialized) return;
     initialized = true;
-    if (journal.organizeTask != null) {
+    // 若用户没传特定单句且该人物已无未整理新消息，则默认切到手动挑选以便随时复盘旧片段。
+    if (scope == _OrganizeScope.unorganized &&
+        journal.unorganizedMessages(widget.who).isEmpty) {
+      scope = _OrganizeScope.manual;
+    }
+    if (journal.organizeTask?['phase'] == 'running') {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted) advance();
+        if (mounted) driveRunner();
       });
     }
   }
 
-  /// 后台停止轮询，前台立即核对一次；原有本地进度和远端任务一直保留。
-  @override
-  void didChangeAppLifecycleState(AppLifecycleState state) {
-    foreground = state == AppLifecycleState.resumed;
-    poll?.cancel();
-    if (foreground &&
-        journal.organizeTask != null &&
-        ModalRoute.of(context)?.isCurrent == true) {
-      advance();
-    }
-  }
-
-  /// 释放页面定时器及控制器，远端任务可由下一次打开时接续。
   @override
   void dispose() {
-    WidgetsBinding.instance.removeObserver(this);
-    poll?.cancel();
+    disposedFlag = true;
     _scroll.dispose();
     super.dispose();
   }
 
-  /// 打开独立批处理配置；当前选择留在原页面。
-  Future<void> settings() async {
+  /// 打开「档案整理」模型配置页。
+  Future<void> openModelSettings() async {
     final config = await readConfig(ModelFeature.batch);
-    if (mounted) {
-      await push(
-        context,
-        _FeatureModelSettings(feature: ModelFeature.batch, initial: config),
-      );
-    }
+    if (!mounted) return;
+    await push(
+      context,
+      _FeatureModelSettings(feature: ModelFeature.batch, initial: config),
+    );
+    await _refreshModelConfig();
   }
 
-  /// 恢复已确认的任务。每次仅有一个查询或入账操作在进行。
-  Future<void> advance({
-    bool retry = false,
-    bool resubmit = false,
-    Doc? config,
-  }) async {
+  /// 驱动本机分幕提取器运行，支持暂停、继续与失败幕单独重试。
+  Future<void> driveRunner({bool resumeFirst = false, Doc? explicitConfig}) async {
     final job = journal.organizeTask;
-    if (advancing || job == null || !mounted) return;
-    if (job['phase'] == 'complete' || (job['phase'] == 'partial' && !retry)) {
-      return;
-    }
-    advancing = true;
-    poll?.cancel();
+    if (runningLoop || job == null || !mounted) return;
+    runningLoop = true;
     setState(() => issue = null);
-    var retryRead = false;
     try {
-      final saved = config ?? await readConfig(ModelFeature.batch);
+      final cfg = explicitConfig ?? await readConfig(ModelFeature.batch);
+      if (str(cfg['key']).trim().isEmpty || str(cfg['model']).trim().isEmpty) {
+        throw const FormatException('请先在「设置 → 档案整理」配置可用的文本模型和 API Key。');
+      }
       final runner = OrganizeTask(
         journal,
-        BatchApi(ModelService({...saved, 'model': job['model']})),
+        ModelService({
+          ...cfg,
+          if (str(job['model']).isNotEmpty) 'model': job['model'],
+          if (str(job['base']).isNotEmpty) 'base': job['base'],
+        }),
       );
-      if (retry) await runner.retry(job);
-      if (resubmit) await runner.resubmitUnconfirmed(job);
-      await runner.advance();
+      if (resumeFirst) await runner.resume(job);
+      await runner.advance(isCancelled: () => disposedFlag);
     } catch (e) {
-      // 只自动重试已有任务的查询和下载；重发付费任务需核对受理结果。
-      retryRead =
-          (e is BatchConnectionError || e is BatchHttpError && e.retryable) &&
-          [
-            'remote',
-            'import',
-            'cleanup',
-            'creating',
-          ].contains(journal.organizeTask?['phase']);
       if (mounted) {
         setState(
           () => issue = e is FormatException
               ? e.message
-              : e is PlatformException
-              ? '无法读取批处理配置，请解锁后继续。'
-              : '整理未完成，请检查网络或本机存储后继续。',
+              : '整理中断，已完成进度均已保存，请检查网络后继续。',
         );
       }
     } finally {
-      advancing = false;
-    }
-    if (!mounted) return;
-    setState(() {});
-    if (foreground &&
-        (retryRead ||
-            (issue == null && journal.organizeTask?['phase'] == 'remote'))) {
-      poll = Timer(const Duration(seconds: 30), advance);
+      runningLoop = false;
+      if (mounted) setState(() {});
     }
   }
 
-  /// 提交前固定原话及模型，按实际分组数选择即时请求或远端 Batch。
-  Future<void> run(Journal j, List<Doc> messages) async {
-    if (demo) throw const FormatException('浏览器演示只展示虚构档案。真机配置模型后可整理所选原话。');
-    if (busy || j.organizeTask != null) return;
-    final who = widget.who;
-    setState(() {
-      busy = true;
-      progress = '正在读取批处理模型…';
-    });
-    try {
-      final config = await readConfig(ModelFeature.batch);
-      if (!mounted) return;
-      setState(() => busy = false);
-      if (str(config['key']).isEmpty ||
-          !supportsBatchModel(str(config['model'])) ||
-          ModelProvider.fromBase(str(config['base'])) != ModelProvider.openai) {
-        if (await confirm(
-              context,
-              '请先配置批处理模型',
-              '在「设置 → AI 功能模型 → 批处理模型」选择 OpenAI 型号并保存。已选原话会为你保留。',
-              yes: '去配置',
-            ) &&
-            mounted) {
-          await settings();
-        }
-        return;
-      }
-      final groups = organizeGroups(messages), remote = groups.length > 1;
-      if (!await confirm(
+  /// 计算当前所选模式命中的原话列表（按时间正序）。
+  List<Doc> _targetMessages(Journal j) {
+    final all = ordered(j, widget.who);
+    switch (scope) {
+      case _OrganizeScope.unorganized:
+        return j.unorganizedMessages(widget.who);
+      case _OrganizeScope.recentDays:
+        final cutoff = DateTime.now().toUtc().subtract(
+          Duration(days: recentDays),
+        );
+        return [
+          for (final m in all)
+            if (m['share'] != true &&
+                (DateTime.tryParse(str(m['time']))?.isAfter(cutoff) ?? false))
+              m,
+        ];
+      case _OrganizeScope.manual:
+        return [for (final m in all) if (manualIds.contains(m['id'])) m];
+    }
+  }
+
+  /// 启动新的分幕整理任务。
+  Future<void> startOrganize(
+    Journal j,
+    List<Doc> selectedMessages,
+    List<List<Doc>> scenes,
+  ) async {
+    if (demo) {
+      throw const FormatException('当前为纯演示编译模式。本地或真机正常运行即可调用真实模型整理。');
+    }
+    if (runningLoop || j.organizeTask != null) return;
+    final config = await readConfig(ModelFeature.batch);
+    if (!mounted) return;
+    if (str(config['key']).trim().isEmpty ||
+        str(config['model']).trim().isEmpty) {
+      if (await confirm(
             context,
-            '发送所选 ${messages.length} 条原话？',
-            '将原文、说话人、日期与分享标题发送到 api.openai.com 的 ${config['model']}。'
-                '${remote ? '共 ${groups.length} 批，将上传批处理文件。受理后可以关闭 App，处理窗口为 24 小时。' : '本次一批即可处理，结果将即时保存。'}',
-            yes: '开始整理',
-          ) ||
-          !mounted) {
-        return;
+            '请先配置档案整理模型',
+            '支持 DeepSeek、Gemini、阿里云百炼、OpenAI 或自定义兼容接口的任意文本对话模型。',
+            yes: '去配置',
+          ) &&
+          mounted) {
+        await openModelSettings();
       }
-      setState(() {
-        busy = true;
-        progress = '正在准备整理任务…';
-      });
-      if (remote) {
-        await OrganizeTask.start(j, who, groups, str(config['model']));
-        if (mounted) await advance(config: config);
-        return;
-      }
-      var completed = 0;
-      setState(() => progress = '正在整理 0 / ${messages.length} 条');
-      await for (final batch in ModelService(config).extractBatches(messages)) {
-        await j.archive(who, batch.messages, batch.facts);
-        if (!mounted) return;
-        completed += batch.messages.length;
-        setState(() {
-          ids.removeAll(batch.messages.map((m) => m['id']));
-          progress = '正在整理 $completed / ${messages.length} 条';
-        });
-      }
+      return;
+    }
+    if (scenes.isEmpty) {
+      // 所选原话全部为纯表情或系统占位噪音时，直接标记为已整理无需浪费 Token。
+      await j.archive(widget.who, selectedMessages, const []);
       if (mounted) {
-        setState(() => busy = false);
-        await notice(context, '整理完成', '有明确依据的事实已收录。有歧义的内容可在手帐首页确认。');
+        await notice(context, '已完成预筛', '所选记录均为纯表情或系统提示，无需消耗模型额度，已标记处理完毕。');
         if (mounted && Navigator.canPop(context)) Navigator.pop(context);
       }
-    } finally {
-      if (mounted) setState(() => busy = false);
+      return;
     }
+    final host = modelUri(str(config['base'])).host;
+    if (!await confirm(
+          context,
+          '开始分幕提炼 ${scenes.length} 幕对话？',
+          '已从 ${selectedMessages.length} 条原话中剔除纯表情与系统噪音，将发往 $host（${config['model']}）逐幕提炼个人简介、喜好、忌口、雷点与相处原则。中途可随时暂停。',
+          yes: '开始提炼',
+        ) ||
+        !mounted) {
+      return;
+    }
+    await OrganizeTask.start(j, widget.who, scenes, config);
+    if (mounted) await driveRunner(explicitConfig: config);
   }
 
-  /// 任务期间替换整页并禁止手势返回；只在可恢复的错误或终态开放操作。
-  Widget statusPage(BuildContext c, Doc? job) {
-    final phase = job?['phase'];
-    final complete = phase == 'complete', partial = phase == 'partial';
-    final locked = advancing || (issue == null && !complete && !partial);
-    final saved = job?['saved'] ?? 0, total = job?['total'] ?? 0;
-    final label =
-        issue ??
+  /// 渲染正在执行、已暂停或已完成的任务状态看板。
+  Widget _statusBoard(BuildContext c, Doc job) {
+    final phase = str(job['phase']);
+    final doneCount = (job['done'] as List? ?? const []).length;
+    final failedCount = (job['failed'] as List? ?? const []).length;
+    final totalScenes = job['count'] as int? ?? 0;
+    final factsAdded = job['factsAdded'] as int? ?? 0;
+    final pendingAdded = job['pendingAdded'] as int? ?? 0;
+    final isRunning = phase == 'running' && runningLoop;
+    final isComplete = phase == 'complete';
+    final isPaused = phase == 'paused' || (phase == 'running' && !runningLoop);
+    final isPartial = phase == 'partial';
+
+    final titleText = issue ??
         switch (phase) {
-          'upload' => '正在上传 $total 条原话',
-          'ready' || 'creating' => '正在确认 OpenAI 是否受理',
-          'remote' => 'OpenAI 已受理，可关闭 App',
-          'import' => '正在保存整理结果',
-          'cleanup' => '正在清理远端文件',
-          'complete' => '整理完成',
-          'partial' => '部分原话尚未整理。${job?['reason']}',
-          _ => progress,
+          'complete' => '分幕提炼已完成',
+          'paused' => '已暂停在安全检查点',
+          'partial' => '已完成 $doneCount 幕，$failedCount 幕待重试',
+          _ => isRunning ? '正在提炼对话幕 ($doneCount / $totalScenes)…' : '准备继续提炼…',
         };
-    return PopScope(
-      canPop: !locked,
-      child: CupertinoPageScaffold(
-        navigationBar: CupertinoNavigationBar(
-          automaticallyImplyLeading: !locked,
-          middle: const Text('整理到手帐'),
-        ),
-        child: SafeArea(
-          child: Center(
-            child: SingleChildScrollView(
-              padding: const EdgeInsets.all(24),
-              child: Column(
+
+    return CupertinoPageScaffold(
+      backgroundColor: col(c, paper),
+      navigationBar: const CupertinoNavigationBar(middle: Text('整理到手帐')),
+      child: SafeArea(
+        child: Center(
+          child: SingleChildScrollView(
+            padding: const EdgeInsets.all(24),
+            child: paperCard(
+              c,
+              Column(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  if (locked) const CupertinoActivityIndicator(),
-                  const SizedBox(height: 12),
-                  txt(c, label, weight: FontWeight.bold),
-                  if (job != null) ...[
-                    txt(
-                      c,
-                      '${job['model']} · 已保存 $saved / $total 条',
-                      tone: muted,
+                  if (isRunning)
+                    const Padding(
+                      padding: EdgeInsets.only(bottom: 14),
+                      child: CupertinoActivityIndicator(radius: 13),
+                    )
+                  else
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 12),
+                      child: Icon(
+                        isComplete
+                            ? CupertinoIcons.checkmark_seal_fill
+                            : CupertinoIcons.pause_circle,
+                        size: 40,
+                        color: col(c, rust),
+                      ),
                     ),
-                    if (phase == 'remote' || phase == 'import')
-                      txt(
+                  txt(c, titleText, size: 19, weight: FontWeight.bold),
+                  const SizedBox(height: 8),
+                  txt(
+                    c,
+                    '模型：${job['model']} · 进度：$doneCount / $totalScenes 幕',
+                    size: 14,
+                    tone: muted,
+                  ),
+                  const SizedBox(height: 6),
+                  txt(
+                    c,
+                    '本次新增档案 $factsAdded 条 · 待确认 $pendingAdded 条',
+                    size: 15,
+                    tone: rust,
+                  ),
+                  if (job['reason'] != null && issue == null) ...[
+                    const SizedBox(height: 8),
+                    txt(c, str(job['reason']), size: 13, tone: muted),
+                  ],
+                  const SizedBox(height: 20),
+                  if (isRunning)
+                    act(
+                      '暂停（跑完当前幕后停住）',
+                      () => guard(
                         c,
-                        '模型已处理 ${(job['prior'] ?? 0) + (job['processed'] ?? 0)} / ${job['count']} 批',
+                        () => OrganizeTask(
+                          journal,
+                          ModelService(loadedConfig ?? const {}),
+                        ).pause(job),
                       ),
-                    if (!locked && issue != null) ...[
-                      act('继续核对并整理', () => advance()),
-                      if (phase == 'creating')
-                        act('重新提交', () async {
-                          if (await confirm(
-                                c,
-                                '重新提交未确认的任务？',
-                                '会再次查询 OpenAI。请确认此前未被受理，以免重复计费。',
-                                yes: '核对并提交',
-                              ) &&
-                              mounted) {
-                            await advance(resubmit: true);
-                          }
-                        }),
-                      act('批处理模型设置', () => guard(c, settings)),
-                    ],
-                    if (!locked && partial)
-                      primary(
-                        '只重试剩余 ${total - saved} 条',
-                        () => advance(retry: true),
-                      ),
-                    if (!locked &&
-                        (complete ||
-                            partial ||
-                            (issue != null &&
-                                (phase == 'ready' || phase == 'upload'))))
-                      act(
-                        complete ? '完成' : '结束本次整理',
-                        () => guard(c, () async {
-                          if (!complete &&
-                              !await confirm(
-                                c,
-                                '结束本次整理？',
-                                '已保存的记忆会保留，未完成的原话可重新选择。',
-                                yes: '结束',
-                              )) {
-                            return;
-                          }
-                          // 受理前主动结束时清理已经上传的输入文件。
-                          if (phase == 'ready') {
-                            final config = await readConfig(ModelFeature.batch);
-                            await BatchApi(
-                              ModelService(config),
-                            ).deleteFile(job['file']);
-                          }
-                          final groups = journal.organizeSources;
-                          for (final index
-                              in (job['done'] as List).cast<int>()) {
-                            ids.removeAll(groups[index]);
-                          }
+                      icon: CupertinoIcons.pause,
+                    ),
+                  if (!isRunning && (isPaused || isPartial || issue != null)) ...[
+                    primary(
+                      isPartial
+                          ? '仅重试剩余 ${totalScenes - doneCount} 幕'
+                          : '继续提炼剩余 ${totalScenes - doneCount} 幕',
+                      () => driveRunner(resumeFirst: true),
+                    ),
+                    const SizedBox(height: 8),
+                    act('更换或检查整理模型', openModelSettings),
+                  ],
+                  if (!isRunning) ...[
+                    if (isComplete && pendingAdded > 0)
+                      Padding(
+                        padding: const EdgeInsets.only(bottom: 8),
+                        child: primary('去处理待确认记录', () async {
                           await journal.checkpoint(job, null);
-                          if (mounted) setState(() => issue = null);
-                          if (c.mounted && Navigator.canPop(c)) {
-                            Navigator.pop(c);
+                          if (c.mounted) {
+                            await Navigator.of(c).pushReplacement(
+                              CupertinoPageRoute(
+                                builder: (_) => PendingFacts(str(job['who'])),
+                              ),
+                            );
                           }
                         }),
                       ),
+                    act(
+                      isComplete ? '完成并返回手帐' : '结束本次任务（保留已入档结果）',
+                      () => guard(c, () async {
+                        if (!isComplete &&
+                            !await confirm(
+                              c,
+                              '结束当前整理任务？',
+                              '已完成各幕提取出的档案与已整理标记均会保留，剩余原话下次仍可增量整理。',
+                              yes: '结束任务',
+                            )) {
+                          return;
+                        }
+                        await journal.checkpoint(job, null);
+                        if (mounted) setState(() => issue = null);
+                        if (c.mounted && Navigator.canPop(c)) Navigator.pop(c);
+                      }),
+                    ),
                   ],
                 ],
               ),
+              padding: const EdgeInsets.all(22),
             ),
           ),
         ),
@@ -851,96 +1051,217 @@ class _OrganizeState extends State<OrganizePage> with WidgetsBindingObserver {
     );
   }
 
-  /// 所有待发送原话在当前页可见，未选中的资料不会发送。
   @override
   Widget build(BuildContext c) {
     final j = Shelf.of(c);
-    if (busy || j.organizeTask != null) return statusPage(c, j.organizeTask);
+    final activeJob = j.organizeTask;
+    if (activeJob != null) return _statusBoard(c, activeJob);
+
     final all = ordered(
       j,
       widget.who,
     ).where((m) => widget.importIds?.contains(m['id']) ?? true).toList();
+    final unorgCount = j.unorganizedMessages(widget.who).length;
+    final targetMsgs = _targetMessages(j);
+    final scenes = buildSceneWindows(targetMsgs);
+    final modelText = str(loadedConfig?['model']).isEmpty
+        ? '未配置（点击设置）'
+        : '${ModelProvider.fromBase(str(loadedConfig?['base']))?.label ?? '兼容服务'} · ${loadedConfig!['model']}';
+
     final needle = q.trim().toLowerCase();
-    final shown = needle.isEmpty
+    final shownManual = needle.isEmpty
         ? all.reversed.toList()
         : all.reversed
               .where((m) => str(m['text']).toLowerCase().contains(needle))
               .toList();
+
     return CupertinoPageScaffold(
-      navigationBar: const CupertinoNavigationBar(middle: Text('整理到手帐')),
+      backgroundColor: col(c, paper),
+      navigationBar: CupertinoNavigationBar(
+        backgroundColor: col(c, paper),
+        middle: const Text('整理到手帐'),
+        trailing: act('模型', openModelSettings),
+      ),
       child: SafeArea(
         child: Padding(
-          padding: const EdgeInsets.all(16),
+          padding: const EdgeInsets.fromLTRB(18, 10, 18, 16),
           child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              CupertinoSearchTextField(
-                placeholder: '筛选要发给模型的片段',
-                onChanged: (v) => setState(() => q = v),
+              CupertinoSlidingSegmentedControl<_OrganizeScope>(
+                groupValue: scope,
+                children: {
+                  _OrganizeScope.unorganized: Padding(
+                    padding: const EdgeInsets.symmetric(vertical: 6),
+                    child: Text('未整理 ($unorgCount)'),
+                  ),
+                  _OrganizeScope.recentDays: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 6),
+                    child: Text('按时间段'),
+                  ),
+                  _OrganizeScope.manual: const Padding(
+                    padding: EdgeInsets.symmetric(vertical: 6),
+                    child: Text('手动挑选'),
+                  ),
+                },
+                onValueChanged: (v) {
+                  if (v != null) setState(() => scope = v);
+                },
               ),
-              Row(
-                children: [
-                  act(
-                    '选中筛选结果',
-                    () => setState(
-                      () => ids.addAll(shown.map((v) => v['id'] as String)),
+              const SizedBox(height: 8),
+              txt(c, '当前整理模型：$modelText', size: 13, tone: muted),
+
+              if (scope == _OrganizeScope.unorganized)
+                Expanded(
+                  child: Center(
+                    child: paperCard(
+                      c,
+                      Column(
+                        mainAxisSize: MainAxisSize.min,
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          txt(
+                            c,
+                            unorgCount == 0
+                                ? '所有原话均已整理完毕'
+                                : '增量整理 $unorgCount 条新原话',
+                            size: 19,
+                            weight: FontWeight.bold,
+                          ),
+                          const SizedBox(height: 8),
+                          txt(
+                            c,
+                            unorgCount == 0
+                                ? '再次导入更新的微信 / 抖音 / 小红书记录后，新增部分会自动出现在这里；你也可以切换到「按时间段」或「手动挑选」重新提炼。'
+                                : '系统已自动过滤纯表情、纯图片与系统提示，按 90 分钟对话间隔切分为 ${scenes.length} 幕连贯对话，完整保留吵架和好、喜好讨论与承诺的前因后果。',
+                            size: 14,
+                            tone: muted,
+                          ),
+                        ],
+                      ),
+                      padding: const EdgeInsets.all(18),
                     ),
                   ),
-                  const Spacer(),
-                  txt(
-                    c,
-                    '共 ${shown.length} 条 · 已选 ${ids.length} 条',
-                    size: 13,
-                    tone: muted,
-                  ),
-                  const SizedBox(width: 6),
-                  act('清空', () => setState(() => ids.clear())),
-                ],
-              ),
-              Expanded(
-                child: CupertinoScrollbar(
-                  controller: _scroll,
-                  thumbVisibility: true,
-                  child: ScrollConfiguration(
-                    // 桌面默认滚动条会叠在这里，只保留与列表共用控制器的滚动条。
-                    behavior: ScrollConfiguration.of(
-                      c,
-                    ).copyWith(scrollbars: false),
-                    child: ListView.builder(
-                      controller: _scroll,
-                      keyboardDismissBehavior:
-                          ScrollViewKeyboardDismissBehavior.onDrag,
-                      padding: const EdgeInsets.only(right: 12),
-                      itemCount: shown.length,
-                      itemBuilder: (c, i) {
-                        final m = shown[i];
-                        return line(
+                )
+              else if (scope == _OrganizeScope.recentDays)
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      const SizedBox(height: 12),
+                      Wrap(
+                        spacing: 8,
+                        runSpacing: 8,
+                        children: [
+                          for (final d in [7, 30, 90, 365, 3650])
+                            CupertinoButton(
+                              padding: const EdgeInsets.symmetric(
+                                horizontal: 14,
+                                vertical: 8,
+                              ),
+                              minimumSize: Size.zero,
+                              color: col(c, recentDays == d ? rust : panel),
+                              borderRadius: BorderRadius.circular(18),
+                              onPressed: () => setState(() => recentDays = d),
+                              child: Text(
+                                d >= 3650 ? '全部历史' : '最近 $d 天',
+                                style: TextStyle(
+                                  fontSize: 14,
+                                  color: recentDays == d
+                                      ? CupertinoColors.white
+                                      : col(c, ink),
+                                ),
+                              ),
+                            ),
+                        ],
+                      ),
+                      const SizedBox(height: 16),
+                      paperCard(
+                        c,
+                        txt(
                           c,
-                          m['text'],
-                          '${m['speaker']} · ${m['platform']} · ${dateLabel(m['time'])}',
-                          end: Icon(
-                            ids.contains(m['id'])
-                                ? CupertinoIcons.check_mark_circled_solid
-                                : CupertinoIcons.circle,
-                          ),
-                          tap: () => setState(() {
-                            if (!ids.remove(m['id'])) ids.add(m['id']);
-                          }),
-                        );
-                      },
+                          '命中 ${targetMsgs.length} 条原话 → 过滤纯寒暄占位后共 ${scenes.length} 幕连续对话。已人工锁定的档案条目不会被覆盖。',
+                          size: 15,
+                          tone: muted,
+                        ),
+                      ),
+                    ],
+                  ),
+                )
+              else ...[
+                const SizedBox(height: 8),
+                CupertinoSearchTextField(
+                  placeholder: '筛选要发给模型的片段',
+                  onChanged: (v) => setState(() => q = v),
+                ),
+                Row(
+                  children: [
+                    act(
+                      '选中筛选结果',
+                      () => setState(
+                        () => manualIds.addAll(
+                          shownManual.map((v) => v['id'] as String),
+                        ),
+                      ),
+                    ),
+                    const Spacer(),
+                    txt(
+                      c,
+                      '共 ${shownManual.length} 条 · 已选 ${manualIds.length} 条',
+                      size: 13,
+                      tone: muted,
+                    ),
+                    const SizedBox(width: 4),
+                    act('清空', () => setState(manualIds.clear)),
+                  ],
+                ),
+                Expanded(
+                  child: CupertinoScrollbar(
+                    controller: _scroll,
+                    thumbVisibility: true,
+                    child: ScrollConfiguration(
+                      behavior: ScrollConfiguration.of(
+                        c,
+                      ).copyWith(scrollbars: false),
+                      child: ListView.builder(
+                        controller: _scroll,
+                        keyboardDismissBehavior:
+                            ScrollViewKeyboardDismissBehavior.onDrag,
+                        padding: const EdgeInsets.only(right: 12),
+                        itemCount: shownManual.length,
+                        itemBuilder: (c, i) {
+                          final m = shownManual[i];
+                          return line(
+                            c,
+                            str(m['text']),
+                            '${m['speaker']} · ${m['platform']} · ${dateLabel(m['time'])}',
+                            end: Icon(
+                              manualIds.contains(m['id'])
+                                  ? CupertinoIcons.check_mark_circled_solid
+                                  : CupertinoIcons.circle,
+                            ),
+                            tap: () => setState(() {
+                              if (!manualIds.remove(m['id'])) {
+                                manualIds.add(str(m['id']));
+                              }
+                            }),
+                          );
+                        },
+                      ),
                     ),
                   ),
                 ),
-              ),
+              ],
+              const SizedBox(height: 10),
               primary(
-                '整理所选 ${ids.length} 条',
-                ids.isEmpty
+                targetMsgs.isEmpty
+                    ? '没有待整理的所选原话'
+                    : '开始提炼（${targetMsgs.length} 条原话 · ${scenes.length} 幕）',
+                targetMsgs.isEmpty
                     ? null
                     : () => guard(
                         c,
-                        () => run(
-                          j,
-                          all.where((m) => ids.contains(m['id'])).toList(),
-                        ),
+                        () => startOrganize(j, targetMsgs, scenes),
                       ),
               ),
             ],

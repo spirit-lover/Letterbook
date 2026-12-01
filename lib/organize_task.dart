@@ -1,295 +1,207 @@
-import 'dart:convert';
+import 'dart:async';
 import 'domain.dart';
 import 'journal.dart';
 import 'services.dart';
 
-/// 远端任务按本机 SQLite 的阶段推进。每次重新打开使用原来的模型、批次和提交标识。
+/// 本机 SQLite 检查点驱动的通用分幕提取器，支持任意兼容模型、并发提炼、暂停恢复与失败幕单独重试。
 class OrganizeTask {
-  OrganizeTask(this.journal, this.api);
+  OrganizeTask(this.journal, this.model);
   final Journal journal;
-  final BatchApi api;
+  final ModelService model;
 
-  /// 先持久化用户确认的范围，任何上传都发生在事务成功之后。
+  /// 持久化本次分幕整理的对话幕列表与初始检查点，不依赖任何专有云端队列。
   static Future<void> start(
     Journal journal,
     String who,
-    List<List<Doc>> groups,
-    String model,
+    List<List<Doc>> scenes,
+    Doc modelConfig,
   ) => journal.checkpoint(
     null,
     {
       'who': who,
-      'model': model,
+      'model': str(modelConfig['model']),
+      'base': str(modelConfig['base']),
       'attempt': uid(),
-      'phase': 'upload',
+      'phase': 'running',
       'done': <int>[],
+      'failed': <int>[],
       'saved': 0,
-      'total': groups.fold<int>(0, (sum, g) => sum + g.length),
-      'count': groups.length,
+      'factsAdded': 0,
+      'pendingAdded': 0,
+      'total': scenes.fold<int>(0, (sum, g) => sum + g.length),
+      'count': scenes.length,
     },
     sources: [
-      for (final g in groups) [for (final m in g) m['id'] as String],
+      for (final g in scenes) [for (final m in g) m['id'] as String],
     ],
   );
 
-  /// 重试只包含尚未原子入库的输入，保留模型及原有来源编号。
-  Future<void> retry(Doc job) async {
-    if (job['phase'] != 'partial') return;
+  /// 将任务标记为暂停，当前在途的单幕完成后即安全停在检查点。
+  Future<void> pause(Doc job) async {
+    if (job['phase'] != 'running') return;
+    await journal.checkpoint(job, {...job, 'phase': 'paused'});
+  }
+
+  /// 从暂停或部分失败状态恢复继续处理剩余未完成的对话幕。
+  Future<void> resume(Doc job) async {
+    if (!['paused', 'partial'].contains(job['phase'])) return;
     final next = {
       ...job,
-      'attempt': uid(),
-      'phase': 'upload',
-      'processed': 0,
-      'prior': (job['done'] as List).length,
-    };
-    for (final field in ['file', 'remote', 'reason', 'cleanup', 'receipt']) {
-      next.remove(field);
-    }
+      'phase': 'running',
+      'failed': <int>[],
+    }..remove('reason');
     await journal.checkpoint(job, next);
   }
 
-  /// 映射里的每个位置与模型的 m1、m2 等编号严格对应，缺项时保护来源关系。
-  List<Doc> _messages(String who, List<String> ids) => [
-    for (final id in ids)
-      journal.get(who, 'message', id) ??
-          (throw const FormatException('当前档案缺少本批原话，无法关联整理结果。')),
+  /// 读取单幕原话实体，若原话在整理中途被用户手动清空则跳过空项。
+  List<Doc> _resolveSceneMessages(String who, List<String> ids) => [
+    for (final id in ids) ?journal.get(who, 'message', id),
   ];
 
-  /// 一次推进到下一次需要等待的位置；查询阶段每次仅轮询一次。
-  Future<void> advance() async {
+  /// 提取当前已保存的可聚合槽位摘要简表，辅助模型准确判断追加（append）或覆盖（replace）。
+  List<Doc> _existingSlotDigest(String who) => [
+    for (final f in journal.rows(who, 'memory'))
+      if (f['status'] == 'saved' && sectionOf(f) != ProfileSection.shares)
+        {
+          'section': sectionOf(f).name,
+          'slot': f['slot'],
+          'summary': f['summary'],
+        },
+  ];
+
+  /// 推进当前分幕任务直至全部完成、被用户暂停或遇到不可继续的网络/鉴权异常。
+  Future<void> advance({
+    int concurrency = 2,
+    bool Function()? isCancelled,
+  }) async {
     final groups = journal.organizeSources;
     var job = journal.organizeTask;
-    if (job == null) return;
-    // 读取 Keychain 中的当前凭据，但与模型相关的请求始终使用任务创建时的 ID。
-    if (api.model.config['model'] != job['model']) {
-      throw const FormatException('任务模型与提交记录不一致。');
-    }
-    while (job != null) {
-      final current = job, phase = current['phase'];
-      final attempt = current['attempt'] as String;
-      switch (phase) {
-        case 'upload':
-          final lines = StringBuffer();
-          final done = (current['done'] as List).toSet();
-          for (var i = 0; i < groups.length; i++) {
-            if (done.contains(i)) continue;
-            lines.writeln(
-              jsonEncode({
-                'custom_id': 'g$i',
-                'method': 'POST',
-                'url': '/v1/chat/completions',
-                'body': api.model.extractionBody(
-                  _messages(current['who'], groups[i]),
-                ),
-              }),
-            );
-          }
-          final file = await api.upload(attempt, lines.toString());
-          await journal.checkpoint(current, {
-            ...current,
-            'file': file,
-            'phase': 'ready',
-          });
-        case 'ready':
-          // 先记下即将创建。即使回执丢失或被杀进程，也先查远端再允许重发。
-          await journal.checkpoint(current, {...current, 'phase': 'creating'});
-          final creating = journal.organizeTask!;
-          try {
-            final id = await api.create(creating['file'], attempt);
-            await journal.checkpoint(creating, {
-              ...creating,
-              'phase': 'remote',
-              'remote': id,
-            });
-          } on BatchHttpError catch (e) {
-            if (e.status >= 400 &&
-                e.status < 500 &&
-                e.status != 408 &&
-                e.status != 409) {
-              await journal.checkpoint(creating, {
-                ...creating,
-                'phase': 'ready',
-              });
-            }
-            rethrow;
-          }
-        case 'creating':
-          final id = await api.find(current['file'], attempt);
-          if (id == null) {
-            throw const FormatException(
-              '创建回执尚未确认，OpenAI 任务列表暂未找到此次提交。请稍后核对；若已确认未受理，可重新提交。',
-            );
-          }
-          await journal.checkpoint(current, {
-            ...current,
-            'phase': 'remote',
-            'remote': id,
-          });
-        case 'remote':
-          final status = await api.status(current['remote']);
-          final state = status['status'];
-          final counts = status['request_counts'];
-          final processed = counts is Map
-              ? (counts['completed'] as int? ?? 0) +
-                    (counts['failed'] as int? ?? 0)
-              : 0;
-          if ([
-            'validating',
-            'in_progress',
-            'finalizing',
-            'cancelling',
-          ].contains(state)) {
-            if (current['processed'] != processed) {
-              await journal.checkpoint(current, {
-                ...current,
-                'processed': processed,
-              });
-            }
-            return;
-          }
-          if (![
-            'completed',
-            'expired',
-            'failed',
-            'cancelled',
-          ].contains(state)) {
-            throw const FormatException('OpenAI 返回了无法识别的任务状态。');
-          }
-          // 只持久化取回结果所需的字段，避免保存可能含原文的服务端错误说明。
-          final errors = status['errors'];
-          final details = errors is Map ? errors['data'] : null;
-          final first = details is List ? details.firstOrNull : null;
-          await journal.checkpoint(current, {
-            ...current,
-            'phase': 'import',
-            'processed': processed,
-            'receipt': {
-              'status': state,
-              'output_file_id': status['output_file_id'],
-              'error_file_id': status['error_file_id'],
-              'code': first is Map ? first['code'] : null,
-            },
-          });
-        case 'import':
-          await _import(current, groups, current['receipt']);
-        case 'cleanup':
-          final files = (current['cleanup'] as List).cast<String>();
-          if (files.isNotEmpty) {
-            await api.deleteFile(files.first);
-            await journal.checkpoint(current, {
-              ...current,
-              'cleanup': files.sublist(1),
-            });
-          } else {
-            final complete = current['saved'] == current['total'];
-            await journal.checkpoint(current, {
-              ...current,
-              'phase': complete ? 'complete' : 'partial',
-            });
-          }
-        case 'complete':
-        case 'partial':
-          return;
-        default:
-          throw const FormatException('本机整理任务状态异常。');
-      }
-      job = journal.organizeTask;
-    }
-  }
+    if (job == null || job['phase'] != 'running') return;
 
-  /// 用户明确重发时再次核对，找到已有任务就接回，避免创建第二份。
-  Future<void> resubmitUnconfirmed(Doc job) async {
-    final id = await api.find(job['file'], job['attempt']);
-    await journal.checkpoint(job, {
-      ...job,
-      'phase': id == null ? 'ready' : 'remote',
-      'remote': ?id,
-    });
-  }
+    final who = str(job['who']);
+    final done = (job['done'] as List? ?? const []).cast<int>().toSet();
+    final failed = <int>{};
+    String? lastError;
 
-  /// 先收全收据，再按输入顺序入账；失败批次保留给用户选择重试。
-  Future<void> _import(
-    Doc initial,
-    List<List<String>> groups,
-    Doc status,
-  ) async {
-    final byGroup = <String, Doc>{};
-    final files = <String>{initial['file']};
-    String? fileIssue;
-    for (final key in ['output_file_id', 'error_file_id']) {
-      final file = status[key];
-      if (file is! String || file.isEmpty) continue;
-      files.add(file);
-      try {
-        final result = await api.results(file);
-        if (result.malformed) fileIssue = '结果文件中有无法解析的批次。';
-        for (final row in result.rows) {
-          if (row['custom_id'] is String) {
-            byGroup.putIfAbsent(row['custom_id'], () => row);
-          }
-        }
-      } on BatchHttpError catch (e) {
-        if (e.status != 404) rethrow;
-        // 同一项目仍可读取任务时，过期的文件才按缺失结果处理。换错 Key 时保留检查点。
-        await api.status(initial['remote']);
-        fileIssue = '远端结果文件已不可取回。';
+    final pendingIndices = <int>[
+      for (var i = 0; i < groups.length; i++)
+        if (!done.contains(i)) i,
+    ];
+
+    // 按小并发窗口分批推进：既比单线程串行快一倍，又能每完成一轮立即写入检查点并响应暂停。
+    final step = concurrency < 1 ? 1 : concurrency;
+    for (var offset = 0; offset < pendingIndices.length; offset += step) {
+      final latestJob = journal.organizeTask;
+      if (latestJob == null ||
+          latestJob['attempt'] != job!['attempt'] ||
+          latestJob['phase'] != 'running' ||
+          (isCancelled?.call() ?? false)) {
+        return;
       }
-    }
-    Doc job = initial;
-    final done = (job['done'] as List).cast<int>().toSet();
-    String reason = status['code'] != null
-        ? batchErrorMessage(0, status['code'])
-        : switch (status['status']) {
-            'expired' => '24 小时处理窗口已到期。',
-            'cancelled' => '远端任务已取消。',
-            _ => '部分批次没有返回有效结果。',
-          };
-    reason = fileIssue ?? reason;
-    for (var i = 0; i < groups.length; i++) {
-      if (done.contains(i)) continue;
-      final row = byGroup['g$i'];
-      if (row == null) continue;
-      final response = row['response'], error = row['error'];
-      if (response is! Map || response['status_code'] != 200) {
-        final body = response is Map ? response['body'] : null;
-        final detail = error is Map
-            ? error
-            : (body is Map ? body['error'] : null);
-        reason = batchErrorMessage(
-          response is Map ? response['status_code'] as int? ?? 0 : 0,
-          detail is Map ? detail['code'] : null,
-        );
-        continue;
-      }
-      final messages = _messages(job['who'], groups[i]);
-      late List<Doc> facts;
-      try {
-        final body = response['body'];
-        if (body is! Doc) throw const FormatException('模型响应缺少正文。');
-        facts = api.model.extractionFacts(messages, decodeChatAnswer(body));
-      } on FormatException catch (e) {
-        reason = e.message;
-        continue;
-      }
-      done.add(i);
-      await journal.archive(
-        job['who'],
-        messages,
-        facts,
-        task: job,
-        nextTask: {
-          ...job,
-          'done': done.toList(),
-          'saved': (job['saved'] as int) + messages.length,
-        },
+      job = latestJob;
+
+      final sliceIndices = pendingIndices.sublist(
+        offset,
+        (offset + step) > pendingIndices.length
+            ? pendingIndices.length
+            : (offset + step),
       );
-      job = journal.organizeTask!;
+      final digest = _existingSlotDigest(who);
+
+      final outcomes = await Future.wait(
+        sliceIndices.map((sceneIndex) async {
+          final messages = _resolveSceneMessages(who, groups[sceneIndex]);
+          if (messages.isEmpty) {
+            return (
+              index: sceneIndex,
+              messages: const <Doc>[],
+              facts: const <Doc>[],
+              error: null as String?,
+            );
+          }
+          try {
+            final collected = <Doc>[];
+            await for (final sub in model.extractBatches(
+              messages,
+              existingDigest: digest,
+            )) {
+              collected.addAll(sub.facts);
+            }
+            return (
+              index: sceneIndex,
+              messages: messages,
+              facts: collected,
+              error: null as String?,
+            );
+          } catch (e) {
+            final msg = e is FormatException
+                ? e.message
+                : '网络或模型请求异常，未完成的对话幕已保留。';
+            return (
+              index: sceneIndex,
+              messages: messages,
+              facts: const <Doc>[],
+              error: msg,
+            );
+          }
+        }),
+      );
+
+      for (final item in outcomes) {
+        final currentJob = journal.organizeTask;
+        if (currentJob == null || currentJob['attempt'] != job!['attempt']) {
+          return;
+        }
+        job = currentJob;
+        if (item.error != null) {
+          failed.add(item.index);
+          lastError = item.error;
+          continue;
+        }
+        done.add(item.index);
+        final nextMeta = {
+          ...job,
+          'done': done.toList()..sort(),
+          'failed': failed.toList()..sort(),
+          'saved': (job['saved'] as int? ?? 0) + item.messages.length,
+        };
+        final delta = await journal.archive(
+          who,
+          item.messages,
+          item.facts,
+          task: job,
+          nextTask: nextMeta,
+        );
+        job = journal.organizeTask;
+        if (job != null && (delta.saved > 0 || delta.pending > 0)) {
+          await journal.checkpoint(job, {
+            ...job,
+            'factsAdded': (job['factsAdded'] as int? ?? 0) + delta.saved,
+            'pendingAdded': (job['pendingAdded'] as int? ?? 0) + delta.pending,
+          });
+          job = journal.organizeTask;
+        }
+      }
+
+      // 若连续全部失败（例如 API Key 无效或断网），提前中止剩余批次避免无效刷错。
+      if (outcomes.every((o) => o.error != null)) {
+        break;
+      }
     }
-    await journal.checkpoint(job, {
-      ...job,
-      'phase': 'cleanup',
-      'cleanup': files.toList(),
-      'reason': reason,
+
+    final finalJob = journal.organizeTask;
+    if (finalJob == null ||
+        finalJob['attempt'] != job?['attempt'] ||
+        finalJob['phase'] == 'paused') {
+      return;
+    }
+    final allDone = done.length >= groups.length;
+    await journal.checkpoint(finalJob, {
+      ...finalJob,
+      'done': done.toList()..sort(),
+      'failed': failed.toList()..sort(),
+      'phase': allDone ? 'complete' : 'partial',
+      if (!allDone && lastError != null) 'reason': lastError,
     });
   }
 }
