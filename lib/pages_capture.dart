@@ -267,15 +267,36 @@ class _ImportState extends State<ImportPage> {
   List<Conversation> chats = [];
   Conversation? chat;
   String? self;
+  String dateRange = '日期未知';
+  bool hasShare = false, hasPlainMessage = false;
   bool loading = false, committing = false;
   Map<String, String> links = {};
 
-  /// 采用已确认过的账号映射，避免把只有对方发言的历史认成自己。
+  /// 采用已确认过的账号映射，并一次性缓存日期区间与分享标志，避免大文件重绘时反复排序。
   void pick(Journal j, Conversation v) {
+    String? earliest, latest;
+    var share = false, plain = false;
+    for (final m in v.messages) {
+      final t = str(m['time']);
+      if (t.isNotEmpty) {
+        if (earliest == null || t.compareTo(earliest) < 0) earliest = t;
+        if (latest == null || t.compareTo(latest) > 0) latest = t;
+      }
+      if (m['share'] == true) {
+        share = true;
+      } else {
+        plain = true;
+      }
+    }
     setState(() {
       chat = v;
       links = {};
       self = j.get('', 'mapping', v.key)?['self'] ?? v.suggestedMe;
+      dateRange = earliest == null
+          ? '日期未知'
+          : '${dateLabel(earliest)} — ${dateLabel(latest)}';
+      hasShare = share;
+      hasPlainMessage = plain;
     });
   }
 
@@ -383,12 +404,6 @@ class _ImportState extends State<ImportPage> {
   @override
   Widget build(BuildContext c) {
     final j = Shelf.of(c), v = chat;
-    final dates =
-        v?.messages
-            .map((m) => str(m['time']))
-            .where((x) => x.isNotEmpty)
-            .toList()
-          ?..sort();
     final assigned = v == null
         ? ''
         : str(j.get('', 'mapping', v.key)?['person']);
@@ -426,9 +441,7 @@ class _ImportState extends State<ImportPage> {
         line(
           c,
           '归入 ${j.get('', 'person', assigned.isEmpty ? widget.who : assigned)?['name']}',
-          dates == null || dates.isEmpty
-              ? '日期未知'
-              : '${dateLabel(dates.first)} — ${dateLabel(dates.last)}',
+          dateRange,
         ),
         line(
           c,
@@ -451,8 +464,7 @@ class _ImportState extends State<ImportPage> {
           ),
         if (v.skipped > 0)
           txt(c, '跳过 ${v.skipped} 条系统消息或缺少必要字段的记录。', tone: muted, size: 14),
-        if (v.messages.any((m) => m['share'] == true) &&
-            v.messages.any((m) => m['share'] != true))
+        if (hasShare && hasPlainMessage)
           act('关联分享与留言（${links.length}）', () => link(v)),
         const SizedBox(height: 18),
         primary(
@@ -481,12 +493,19 @@ class MessagePicker extends StatefulWidget {
 class _PickerState extends State<MessagePicker> {
   String q = '';
 
-  /// 逐行懒加载匹配结果。
+  /// 逐行懒加载匹配结果，统一不区分大小写并在滑动时收起键盘。
   @override
   Widget build(BuildContext c) {
-    final matches = widget.items
-        .where((v) => '${v['text']} ${v['title']}'.contains(q))
-        .toList();
+    final needle = q.trim().toLowerCase();
+    final matches = needle.isEmpty
+        ? widget.items
+        : widget.items
+              .where(
+                (v) => '${v['text']} ${v['title']}'
+                    .toLowerCase()
+                    .contains(needle),
+              )
+              .toList();
     return CupertinoPageScaffold(
       navigationBar: CupertinoNavigationBar(middle: Text(widget.title)),
       child: SafeArea(
@@ -500,6 +519,8 @@ class _PickerState extends State<MessagePicker> {
             ),
             Expanded(
               child: ListView.builder(
+                keyboardDismissBehavior:
+                    ScrollViewKeyboardDismissBehavior.onDrag,
                 padding: const EdgeInsets.symmetric(horizontal: 18),
                 itemCount: matches.length,
                 itemBuilder: (c, i) => line(
@@ -839,9 +860,12 @@ class _OrganizeState extends State<OrganizePage> with WidgetsBindingObserver {
       j,
       widget.who,
     ).where((m) => widget.importIds?.contains(m['id']) ?? true).toList();
-    final shown = all.reversed
-        .where((m) => str(m['text']).contains(q))
-        .toList();
+    final needle = q.trim().toLowerCase();
+    final shown = needle.isEmpty
+        ? all.reversed.toList()
+        : all.reversed
+              .where((m) => str(m['text']).toLowerCase().contains(needle))
+              .toList();
     return CupertinoPageScaffold(
       navigationBar: const CupertinoNavigationBar(middle: Text('整理到手帐')),
       child: SafeArea(
@@ -862,6 +886,13 @@ class _OrganizeState extends State<OrganizePage> with WidgetsBindingObserver {
                     ),
                   ),
                   const Spacer(),
+                  txt(
+                    c,
+                    '共 ${shown.length} 条 · 已选 ${ids.length} 条',
+                    size: 13,
+                    tone: muted,
+                  ),
+                  const SizedBox(width: 6),
                   act('清空', () => setState(() => ids.clear())),
                 ],
               ),
@@ -876,6 +907,8 @@ class _OrganizeState extends State<OrganizePage> with WidgetsBindingObserver {
                     ).copyWith(scrollbars: false),
                     child: ListView.builder(
                       controller: _scroll,
+                      keyboardDismissBehavior:
+                          ScrollViewKeyboardDismissBehavior.onDrag,
                       padding: const EdgeInsets.only(right: 12),
                       itemCount: shown.length,
                       itemBuilder: (c, i) {

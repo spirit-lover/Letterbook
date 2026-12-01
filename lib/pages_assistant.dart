@@ -29,14 +29,18 @@ class _ReplyState extends State<ReplyPage>
   bool loaded = false, busy = false;
   late Journal j;
 
-  /// 应用切到后台或浏览器标签被隐藏时，也结束当前候选的展示。
+  /// 应用切到后台或浏览器标签被隐藏时，也清空输入框与当前候选；进入时不自动聚焦。
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    // 切换页签或打开回复页时主动释放残留焦点，保证默认不自动弹出键盘。
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) FocusManager.instance.primaryFocus?.unfocus();
+    });
   }
 
-  /// 首次进入读回草稿；从原话进入时优先使用选中的原文。
+  /// 首次进入只读回人设与参考勾选；输入框默认保持空白，仅从原话点「帮我回」时预填。
   @override
   void didChangeDependencies() {
     super.didChangeDependencies();
@@ -47,8 +51,8 @@ class _ReplyState extends State<ReplyPage>
     if (route is PageRoute<dynamic>) _replyRoutes.subscribe(this, route);
     final d = j.get(widget.who, 'draft', 'reply');
     persona = str(d?['persona']).isEmpty ? 'direct' : d!['persona'];
-    input.text = str(widget.source?['text'] ?? d?['input']);
-    notes.text = str(d?['notes']);
+    input.text = str(widget.source?['text']);
+    notes.clear();
     contextIds = Set<String>.from(d?['context'] ?? []);
     memoryIds = Set<String>.from(d?['memories'] ?? []);
     if (widget.source != null) {
@@ -59,30 +63,63 @@ class _ReplyState extends State<ReplyPage>
     }
   }
 
-  /// 推入新页面时立即清除候选，即使稍后返回同一个页面实例。
+  /// 推入任意新页面（含本次参考与管理人设）时立即清空输入框、截图与候选。
   @override
-  void didPushNext() => clearReplies();
+  void didPushNext() => clearSession();
 
-  /// 返回上一页时立即结束请求，不等待退出动画完成。
+  /// 返回上一页时立即结束请求并清空输入与候选，不等待退出动画完成。
   @override
-  void didPop() => clearReplies();
+  void didPop() => clearSession();
 
-  /// 短暂失焦（如弹出键盘）继续保留候选，真正隐藏页面后清除。
+  /// 短暂失焦（如弹出键盘）继续保留当前内容，真正隐藏页面或切后台后清空。
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
     if (state == AppLifecycleState.hidden ||
         state == AppLifecycleState.paused) {
-      clearReplies();
+      clearSession();
     }
   }
 
-  /// 结束当前模型连接并移除生成和编辑中的候选，输入草稿仍可继续使用。
+  /// 结束当前模型连接并移除生成和编辑中的候选（打开选图器等页内操作时仅清候选）。
   void clearReplies() {
     if (replyClient == null && options.isEmpty) return;
     replyClient?.close();
     setState(() {
       replyClient = null;
       busy = false;
+      options = [];
+      generatedFor = '';
+      editing = null;
+      editInput.clear();
+    });
+  }
+
+  /// 离开回复页时严格清空输入框、备注、临时截图与候选回复，并收起键盘。
+  void clearSession() {
+    FocusManager.instance.primaryFocus?.unfocus();
+    final hasState =
+        replyClient != null ||
+        options.isNotEmpty ||
+        input.text.isNotEmpty ||
+        notes.text.isNotEmpty ||
+        screenshots.isNotEmpty ||
+        editing != null;
+    if (!hasState) return;
+    replyClient?.close();
+    if (!mounted) {
+      replyClient = null;
+      input.clear();
+      notes.clear();
+      editInput.clear();
+      screenshots.clear();
+      return;
+    }
+    setState(() {
+      replyClient = null;
+      busy = false;
+      input.clear();
+      notes.clear();
+      screenshots.clear();
       options = [];
       generatedFor = '';
       editing = null;
@@ -103,10 +140,8 @@ class _ReplyState extends State<ReplyPage>
     super.dispose();
   }
 
-  /// 输入和备注按人物保存，截图及候选均不写入草稿。
+  /// 仅按人物保存人设和参考资料，输入框内容、备注、截图及候选均不持久化。
   Future<void> persist() => j.saveDraft(widget.who, {
-    'input': input.text,
-    'notes': notes.text,
     'persona': persona,
     'context': contextIds.toList(),
     'memories': memoryIds.toList(),
@@ -273,7 +308,6 @@ class _ReplyState extends State<ReplyPage>
         input,
         screenshots.isEmpty ? '粘贴她的消息，或在下方选截图' : '可补充截图之外的原话',
         lines: 3,
-        onChange: (_) => guard(c, persist),
       ),
       if (screenshots.isNotEmpty)
         screenshotStrip(
@@ -299,7 +333,6 @@ class _ReplyState extends State<ReplyPage>
         notes,
         '可补充背景、希望的语气，或提醒 AI 避开哪些话题',
         lines: 2,
-        onChange: (_) => guard(c, persist),
       ),
       heading(
         c,
@@ -395,12 +428,17 @@ class _ReplyState extends State<ReplyPage>
           ),
       ],
     ];
-    return widget.standalone
-        ? sheet(c, '帮我回', sections)
-        : ListView(
-            padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
-            children: sections,
-          );
+    return GestureDetector(
+      behavior: HitTestBehavior.translucent,
+      onTap: () => FocusManager.instance.primaryFocus?.unfocus(),
+      child: widget.standalone
+          ? sheet(c, '帮我回', sections)
+          : ListView(
+              keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+              padding: const EdgeInsets.fromLTRB(20, 12, 20, 32),
+              children: sections,
+            ),
+    );
   }
 }
 
@@ -438,6 +476,7 @@ class _ContextState extends State<ContextPage> {
     final labels = <_ChatKey, String>{};
     final counts = <String, int>{};
     _ChatKey? latest;
+    final needle = q.trim().toLowerCase();
     for (final m in _history) {
       final key = _chatKey(m);
       labels.putIfAbsent(key, () {
@@ -446,7 +485,11 @@ class _ContextState extends State<ContextPage> {
         final index = counts.update(platform, (n) => n + 1, ifAbsent: () => 1);
         return '$platform · 导入会话 $index';
       });
-      if (!str(m['text']).contains(q) && !str(m['title']).contains(q)) continue;
+      if (needle.isNotEmpty &&
+          !str(m['text']).toLowerCase().contains(needle) &&
+          !str(m['title']).toLowerCase().contains(needle)) {
+        continue;
+      }
       (matches[key] ??= []).add(m);
       latest = key;
     }
@@ -506,11 +549,18 @@ class _ContextState extends State<ContextPage> {
 
   /// 记忆仍按摘要勾选，只有原话使用对话时间线。
   Widget _memoryChoices(BuildContext c, Journal j) {
+    final needle = q.trim().toLowerCase();
     final list = j
         .rows(widget.who, 'memory')
-        .where((v) => v['status'] == 'saved' && str(v['summary']).contains(q))
+        .where(
+          (v) =>
+              v['status'] == 'saved' &&
+              (needle.isEmpty ||
+                  str(v['summary']).toLowerCase().contains(needle)),
+        )
         .toList();
     return ListView.builder(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       itemCount: list.length,
       itemBuilder: (c, i) {
         final d = list[i];
@@ -774,25 +824,38 @@ class _ModelCatalogState extends State<_ModelCatalog> {
   );
 }
 
-/// 设置总览展示各功能的有效模型，模型密钥只出现在对应的编辑表单。
+/// 设置总览按「服务商 API Key」「AI 功能模型」「回复」分组，彻底移除备份导出入口。
 class SettingsPage extends StatefulWidget {
   const SettingsPage({super.key});
 
-  /// 在返回总览后更新刚保存的功能。
+  /// 在返回总览后更新刚保存的服务商密钥或功能模型。
   @override
   State<SettingsPage> createState() => _SettingsState();
 }
 
-class _SettingsState extends State<SettingsPage> {
-  bool exporting = false, restoring = false;
-  late Future<Map<ModelFeature, Doc>> configs = loadConfigs();
+typedef _SettingsData = ({
+  Map<ModelProvider, Doc> providers,
+  Map<ModelFeature, Doc> features,
+});
 
-  /// 各功能分别读取设置，兼容只有一个全局模型的老版本。
-  Future<Map<ModelFeature, Doc>> loadConfigs() async => Map.fromEntries(
-    await Future.wait(
-      ModelFeature.values.map((f) async => MapEntry(f, await readConfig(f))),
-    ),
-  );
+class _SettingsState extends State<SettingsPage> {
+  late Future<_SettingsData> configs = loadConfigs();
+
+  /// 并行读取全部服务商密钥及生效功能模型，兼容旧版按功能分散存储的密钥。
+  Future<_SettingsData> loadConfigs() async {
+    final providerEntries = await Future.wait(
+      ModelProvider.values.map(
+        (p) async => MapEntry(p, await readProviderConfig(p)),
+      ),
+    );
+    final featureEntries = await Future.wait(
+      activeModelFeatures.map((f) async => MapEntry(f, await readConfig(f))),
+    );
+    return (
+      providers: Map.fromEntries(providerEntries),
+      features: Map.fromEntries(featureEntries),
+    );
+  }
 
   /// 在总览显示厂家和模型名，不泄露密钥。
   String modelLabel(Doc config) {
@@ -801,11 +864,22 @@ class _SettingsState extends State<SettingsPage> {
     return '${ModelProvider.fromBase(str(config['base']))?.label ?? '自定义兼容服务'} · $model';
   }
 
-  /// 只有明确保存才刷新总览，离开未保存的表单不影响有效设置。
-  Future<void> edit(ModelFeature feature, Doc current) async {
+  /// 在总览显示服务商 API Key 配置状态，自定义服务附带域名提示。
+  String providerStatus(ModelProvider provider, Doc config) {
+    final hasKey = str(config['key']).isNotEmpty;
+    if (!hasKey) return '未配置';
+    if (provider == ModelProvider.custom) {
+      final host = Uri.tryParse(str(config['base']))?.host ?? '';
+      return host.isEmpty ? '已配置' : '已配置 · $host';
+    }
+    return '已配置 API Key';
+  }
+
+  /// 进入单个服务商的 API Key 配置页，保存或清除后刷新总览。
+  Future<void> editProvider(ModelProvider provider, Doc current) async {
     final saved = await push<bool>(
       context,
-      _FeatureModelSettings(feature: feature, initial: current),
+      _ProviderKeySettings(provider: provider, initial: current),
     );
     if (saved == true && mounted) {
       setState(() {
@@ -814,113 +888,246 @@ class _SettingsState extends State<SettingsPage> {
     }
   }
 
-  /// 先显示写入状态，再序列化本机手帐，文件选择器取消后恢复按钮。
-  Future<void> exportBackup(Journal j) async {
-    if (demo) throw const FormatException('请在 iPhone 上导出本机备份。');
-    if (exporting || restoring) return;
-    setState(() => exporting = true);
-    bool? saved;
-    try {
-      await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return;
-      saved = await native.invokeMethod<bool>('saveJSON', j.backup());
-    } finally {
-      if (mounted) setState(() => exporting = false);
-    }
-    if (saved == true && mounted) await notice(context, '备份已保存');
-  }
-
-  /// 标记文件读取和实际恢复阶段，用户确认后才替换本机数据。
-  Future<void> restore(Journal j) async {
-    if (demo) throw const FormatException('请在 iPhone 上从「文件」选择备份。');
-    if (exporting || restoring) return;
-    setState(() => restoring = true);
-    try {
-      final file = await native.invokeMethod<String>('pickJSON');
-      if (file == null || !mounted) return;
-      setState(() => restoring = false);
-      if (!await confirm(
-            context,
-            '恢复并替换当前手帐？',
-            '请先导出现有备份。恢复将替换所有本机人物、消息、记忆、人设和草稿，模型密钥保留。',
-            yes: '恢复备份',
-          ) ||
-          !mounted) {
-        return;
-      }
-      setState(() => restoring = true);
-      await WidgetsBinding.instance.endOfFrame;
-      if (!mounted) return;
-      await j.restore(file);
-      if (mounted) Navigator.popUntil(context, (r) => r.isFirst);
-    } finally {
-      if (mounted) setState(() => restoring = false);
+  /// 进入单个功能的模型分配页，自动带入已保存的服务商密钥。
+  Future<void> editFeature(
+    ModelFeature feature,
+    Doc current,
+    Map<ModelProvider, Doc> providers,
+  ) async {
+    final saved = await push<bool>(
+      context,
+      _FeatureModelSettings(
+        feature: feature,
+        initial: current,
+        providerConfigs: providers,
+      ),
+    );
+    if (saved == true && mounted) {
+      setState(() {
+        configs = loadConfigs();
+      });
     }
   }
 
-  /// 模型绑定、人设与数据备份共享原有的设置入口。
+  /// 包裹纸面卡片，使服务商凭据与功能分配在视觉上清晰分层。
+  Widget _card(BuildContext c, List<Widget> children) => Container(
+    margin: const EdgeInsets.only(top: 6),
+    padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 2),
+    decoration: BoxDecoration(
+      color: col(c, panel),
+      borderRadius: BorderRadius.circular(12),
+      border: Border.all(color: col(c, rule)),
+    ),
+    child: Column(children: children),
+  );
+
+  /// 展示服务商 API Key、功能模型分配与人设管理。
   @override
-  Widget build(BuildContext c) {
-    final j = Shelf.of(c);
-    return sheet(c, '设置', [
-      heading(c, 'AI 功能模型'),
-      FutureBuilder<Map<ModelFeature, Doc>>(
-        future: configs,
-        builder: (c, s) {
-          if (s.hasError) {
-            return line(
-              c,
-              '读取模型配置失败',
-              '轻点重新读取本机配置',
-              tap: () => setState(() {
-                configs = loadConfigs();
-              }),
-            );
-          }
-          if (!s.hasData) return const CupertinoActivityIndicator();
-          final entries = s.data!;
+  Widget build(BuildContext c) => sheet(c, '设置', [
+    FutureBuilder<_SettingsData>(
+      future: configs,
+      builder: (c, s) {
+        if (s.hasError) {
           return Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
             children: [
-              for (final f in ModelFeature.values)
+              heading(c, 'AI 功能模型'),
+              line(
+                c,
+                '读取模型配置失败',
+                '轻点重新读取本机配置',
+                tap: () => setState(() {
+                  configs = loadConfigs();
+                }),
+              ),
+            ],
+          );
+        }
+        if (!s.hasData) {
+          return const Padding(
+            padding: EdgeInsets.symmetric(vertical: 24),
+            child: Center(child: CupertinoActivityIndicator()),
+          );
+        }
+        final data = s.data!;
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            heading(c, '服务商 API Key'),
+            txt(
+              c,
+              '按服务商统一填写 API Key，各功能可直接复用；支持 OpenAI、Google（Gemini）等。',
+              size: 13,
+              tone: muted,
+            ),
+            _card(c, [
+              for (final p in ModelProvider.values)
+                line(
+                  c,
+                  p.label,
+                  providerStatus(p, data.providers[p]!),
+                  end: Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      if (str(data.providers[p]!['key']).isNotEmpty)
+                        Icon(
+                          CupertinoIcons.check_mark_circled_solid,
+                          size: 17,
+                          color: col(c, rust),
+                        ),
+                      const SizedBox(width: 6),
+                      Icon(
+                        CupertinoIcons.chevron_right,
+                        size: 14,
+                        color: col(c, muted),
+                      ),
+                    ],
+                  ),
+                  tap: () => editProvider(p, data.providers[p]!),
+                ),
+            ]),
+            heading(c, 'AI 功能模型'),
+            txt(c, '为每个使用场景分配服务商与具体型号。', size: 13, tone: muted),
+            _card(c, [
+              for (final f in activeModelFeatures)
                 line(
                   c,
                   f.label,
-                  modelLabel(entries[f]!),
-                  tap: () => edit(f, entries[f]!),
+                  modelLabel(data.features[f]!),
+                  tap: () => editFeature(f, data.features[f]!, data.providers),
                 ),
-            ],
-          );
-        },
-      ),
-      heading(c, '回复'),
+            ]),
+          ],
+        );
+      },
+    ),
+    heading(c, '回复'),
+    _card(c, [
       line(c, '管理人设', '编辑语气、称呼和说话习惯', tap: () => push(c, const Personas())),
-      heading(c, '数据备份'),
-      txt(c, '备份是明文 JSON，包含私人原话，请存到你信任的位置。', tone: muted, size: 14),
-      line(
+    ]),
+  ]);
+}
+
+/// 独立编辑单个服务商的 API Key（自定义服务同时填写 HTTPS 基础地址）。
+class _ProviderKeySettings extends StatefulWidget {
+  const _ProviderKeySettings({required this.provider, required this.initial});
+  final ModelProvider provider;
+  final Doc initial;
+
+  /// 以当前服务商已保存的凭据作为初始值。
+  @override
+  State<_ProviderKeySettings> createState() => _ProviderKeySettingsState();
+}
+
+class _ProviderKeySettingsState extends State<_ProviderKeySettings> {
+  bool saving = false;
+  late final base = TextEditingController(
+    text: widget.provider == ModelProvider.custom
+        ? str(widget.initial['base'])
+        : widget.provider.base,
+  );
+  late final keyInput = TextEditingController(text: str(widget.initial['key']));
+
+  /// 释放明文输入控制器。
+  @override
+  void dispose() {
+    base.dispose();
+    keyInput.dispose();
+    super.dispose();
+  }
+
+  /// 保存或清空该服务商的 API Key。
+  Future<void> saveKey({bool clear = false}) async {
+    if (saving) return;
+    setState(() => saving = true);
+    try {
+      await writeProviderConfig(
+        widget.provider,
+        clear ? '' : keyInput.text,
+        customBase: widget.provider == ModelProvider.custom ? base.text : null,
+      );
+      if (mounted && ModalRoute.of(context)?.isCurrent == true) {
+        Navigator.pop(context, true);
+      }
+    } finally {
+      if (mounted) setState(() => saving = false);
+    }
+  }
+
+  /// 提供服务商说明、密钥输入及一键清除操作。
+  @override
+  Widget build(BuildContext c) {
+    final isCustom = widget.provider == ModelProvider.custom;
+    final hasExisting = str(widget.initial['key']).isNotEmpty;
+    final hint = switch (widget.provider) {
+      ModelProvider.google => '输入 Google AI Studio 的 Gemini API Key',
+      ModelProvider.openai => '输入 OpenAI API Key（可用于识图、回复和批处理整理）',
+      _ => '输入此服务商的 API Key',
+    };
+    return sheet(c, widget.provider.label, [
+      if (widget.provider == ModelProvider.google)
+        txt(
+          c,
+          '通过 Google 官方 OpenAI 兼容接口接入 Gemini 多模态模型，保存后可在「截图识别」和「回复助手」中选择使用。',
+          size: 14,
+          tone: muted,
+        ),
+      if (kIsWeb)
+        txt(c, '配置仅保存在当前浏览器标签页的会话存储中，关闭标签页后自动清除。', size: 13, tone: muted),
+      if (isCustom) ...[
+        heading(c, '兼容接口地址'),
+        field(c, base, 'HTTPS 基础地址，例如 https://example.com/v1'),
+      ] else
+        line(c, '接口地址', widget.provider.base),
+      heading(c, 'API Key'),
+      field(
         c,
-        exporting ? '正在导出备份…' : '导出完整备份',
-        '包含人物、原话、记忆、人设和草稿',
-        end: exporting ? const CupertinoActivityIndicator() : null,
-        tap: exporting || restoring
+        keyInput,
+        hint,
+        secret: true,
+        onChange: (_) => setState(() {}),
+      ),
+      const SizedBox(height: 18),
+      primary(
+        saving ? '正在保存…' : '保存 API Key',
+        saving ||
+                keyInput.text.trim().isEmpty ||
+                (isCustom && base.text.trim().isEmpty)
             ? null
-            : () => guard(c, () => exportBackup(j)),
+            : () => guard(c, () => saveKey()),
+        loading: saving,
       ),
-      line(
-        c,
-        restoring ? '正在处理备份…' : '恢复备份',
-        '从文件恢复全部手帐',
-        end: restoring ? const CupertinoActivityIndicator() : null,
-        tap: exporting || restoring ? null : () => guard(c, () => restore(j)),
-      ),
+      if (hasExisting)
+        act(
+          '清除此服务商 API Key',
+          saving
+              ? null
+              : () => guard(c, () async {
+                  if (await confirm(
+                        c,
+                        '清除 ${widget.provider.label} 的 API Key？',
+                        '清除后将不再自动填充，已单独保存的功能配置不受影响。',
+                        yes: '清除',
+                      ) &&
+                      mounted) {
+                    await saveKey(clear: true);
+                  }
+                }),
+        ),
     ]);
   }
 }
 
-/// 编辑单个功能的模型和密钥，批处理使用官方 OpenAI 目录。
+/// 编辑单个功能的模型和密钥，支持自动复用服务商已保存的 API Key。
 class _FeatureModelSettings extends StatefulWidget {
-  const _FeatureModelSettings({required this.feature, required this.initial});
+  const _FeatureModelSettings({
+    required this.feature,
+    required this.initial,
+    this.providerConfigs = const {},
+  });
   final ModelFeature feature;
   final Doc initial;
+  final Map<ModelProvider, Doc> providerConfigs;
 
   /// 新表单以当前功能的有效配置为初始草稿。
   @override
@@ -938,18 +1145,49 @@ class _FeatureModelSettingsState extends State<_FeatureModelSettings> {
   late String model = str(widget.initial['model']);
   late ModelProvider? provider = ModelProvider.fromBase(base.text);
 
-  /// 更换厂家时重置模型与未保存的密钥，取消选择或重选原厂家保留草稿。
+  /// 若当前功能尚未填过密钥，则自动尝试复用对应服务商已保存的 API Key。
+  @override
+  void initState() {
+    super.initState();
+    final current = provider;
+    if (current != null && keyInput.text.trim().isEmpty) {
+      final cached = widget.providerConfigs[current];
+      if (cached != null && str(cached['key']).isNotEmpty) {
+        keyInput.text = str(cached['key']);
+        if (current == ModelProvider.custom && base.text.trim().isEmpty) {
+          base.text = str(cached['base']);
+        }
+      } else {
+        readProviderConfig(current).then((doc) {
+          if (!mounted || keyInput.text.trim().isNotEmpty) return;
+          if (str(doc['key']).isNotEmpty) {
+            setState(() {
+              keyInput.text = str(doc['key']);
+              if (current == ModelProvider.custom && base.text.trim().isEmpty) {
+                base.text = str(doc['base']);
+              }
+            });
+          }
+        });
+      }
+    }
+  }
+
+  /// 更换厂家时优先自动填充该厂家已保存的 API Key，避免重复粘贴，并重置模型选择。
   Future<void> pickProvider() async {
     final name = await choose(context, '选择模型厂家', {
       for (final item in ModelProvider.values) item.name: item.label,
     });
     if (!mounted || name == null || name == provider?.name) return;
     final next = ModelProvider.values.byName(name);
+    final saved =
+        widget.providerConfigs[next] ?? await readProviderConfig(next);
+    if (!mounted) return;
     setState(() {
       provider = next;
-      base.text = next.base;
+      base.text = next == ModelProvider.custom ? str(saved['base']) : next.base;
       model = '';
-      keyInput.clear();
+      keyInput.text = str(saved['key']);
     });
   }
 
@@ -976,22 +1214,30 @@ class _FeatureModelSettingsState extends State<_FeatureModelSettings> {
     super.dispose();
   }
 
-  /// 选择其他功能或退出此页均不会把本页密钥复用到不同厂家。
+  /// 选择其他功能或退出此页均不会把本页密钥误用到不同厂家。
   @override
   Widget build(BuildContext c) {
     final selected = provider;
     return sheet(
       c,
       widget.feature == ModelFeature.batch
-          ? '批处理模型'
+          ? '整理到手帐模型'
           : '${widget.feature.label}模型',
       [
-        if (widget.feature == ModelFeature.memory)
-          txt(c, '「整理到手帐」使用「批处理模型」中保存的型号。', size: 14, tone: muted),
         if (widget.feature == ModelFeature.batch)
-          txt(c, '用于整理到手帐。少量原话即时整理，多批原话由 OpenAI 在后台处理。', size: 14, tone: muted),
+          txt(
+            c,
+            '用于将聊天原话整理到手帐。少量原话即时整理，多批原话由 OpenAI Batch 在后台处理。',
+            size: 14,
+            tone: muted,
+          ),
         if (kIsWeb)
-          txt(c, '获取模型会向所选厂家验证 Key。配置仅保存在当前标签页，回复仍为演示。', size: 14, tone: muted),
+          txt(
+            c,
+            '获取模型会向所选厂家验证 Key。配置仅保存在当前标签页，回复仍为演示。',
+            size: 14,
+            tone: muted,
+          ),
         line(
           c,
           '模型厂家',
@@ -1018,7 +1264,9 @@ class _FeatureModelSettingsState extends State<_FeatureModelSettings> {
           field(
             c,
             keyInput,
-            '输入此厂家的 API Key',
+            selected == ModelProvider.google
+                ? '输入 Google AI Studio 的 Gemini API Key'
+                : '输入此厂家的 API Key',
             secret: true,
             onChange: (_) => setState(() => model = ''),
           ),
@@ -1029,7 +1277,8 @@ class _FeatureModelSettingsState extends State<_FeatureModelSettings> {
               model.isEmpty ? '查询此 Key 可见的模型' : model,
               tap: () => guard(c, pickModel),
             ),
-          act(
+          const SizedBox(height: 12),
+          primary(
             saving ? '正在保存…' : '保存模型配置',
             saving || model.isEmpty || keyInput.text.trim().isEmpty
                 ? null

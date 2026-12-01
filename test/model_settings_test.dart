@@ -29,12 +29,19 @@ Future<void> openSettings(
       return value == null ? null : jsonEncode(value);
     }
     if (call.method == 'writeConfig') {
-      features![args!['feature']] = jsonDecode(args['value'] as String);
+      final raw = args!['value'] as String;
+      if (raw.isEmpty) {
+        features!.remove(args['feature']);
+      } else {
+        features![args['feature']] = jsonDecode(raw);
+      }
       return true;
     }
     throw MissingPluginException(call.method);
   });
   addTearDown(() => messenger.setMockMethodCallHandler(native, null));
+  await t.binding.setSurfaceSize(const Size(680, 1200));
+  addTearDown(() => t.binding.setSurfaceSize(null));
   final journal = await Journal.open(memory: true);
   await t.pumpWidget(
     Shelf(
@@ -60,7 +67,7 @@ Future<void> selectOption(WidgetTester t, String row, String option) async {
 
 /// 覆盖离线选择、旧配置回填、保存以及跨厂家的密钥隔离。
 void main() {
-  testWidgets('读取失败时保留旧配置并可重新读取', (t) async {
+  testWidgets('读取失败时保留旧配置并可重新读取；设置页无数据备份与导出入口', (t) async {
     final stored = <String, dynamic>{
       'base': ModelProvider.qwen.base,
       'model': 'qwen-plus',
@@ -68,10 +75,13 @@ void main() {
     };
     await openSettings(t, stored, failFirstRead: true);
     expect(find.text('模型厂家'), findsNothing);
+    expect(find.text('数据备份'), findsNothing);
+    expect(find.text('导出完整备份'), findsNothing);
+    expect(find.text('恢复备份'), findsNothing);
     await t.tap(find.text('读取模型配置失败'));
     await t.pumpAndSettle();
-    expect(find.text('阿里云百炼（北京） · qwen-plus'), findsNWidgets(3));
-    await t.tap(find.text('记忆整理'));
+    expect(find.text('阿里云百炼（北京） · qwen-plus'), findsNWidgets(2));
+    await t.tap(find.text('回复助手'));
     await t.pumpAndSettle();
     expect(find.text('阿里云百炼（北京）'), findsOneWidget);
     expect(find.text('qwen-plus'), findsOneWidget);
@@ -83,10 +93,58 @@ void main() {
       'fixture-old',
     );
   });
+  testWidgets('服务商可配置 Google（Gemini）API Key 并在各功能自动复用', (t) async {
+    final stored = <String, dynamic>{}, features = <String, dynamic>{};
+    await openSettings(t, stored, features: features);
+    // 5 个服务商 + 3 个生效功能均为未配置。
+    expect(find.text('Google（Gemini）'), findsOneWidget);
+    expect(find.text('未配置'), findsNWidgets(8));
+    await t.tap(find.text('Google（Gemini）'));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(CupertinoTextField), 'gm-secret-key');
+    await t.pump();
+    await t.tap(find.text('保存 API Key'));
+    await t.pumpAndSettle();
+    expect(features['provider.google']['key'], 'gm-secret-key');
+    expect(find.text('已配置 API Key'), findsOneWidget);
+
+    await t.ensureVisible(find.text('回复助手'));
+    await t.tap(find.text('回复助手'));
+    await t.pumpAndSettle();
+    await selectOption(t, '模型厂家', 'Google（Gemini）');
+    // 选择 Google 厂家后自动复用已保存的 API Key。
+    expect(
+      t
+          .widget<CupertinoTextField>(find.byType(CupertinoTextField))
+          .controller!
+          .text,
+      'gm-secret-key',
+    );
+    await http.runWithClient(
+      () async {
+        await t.tap(find.text('获取并选择模型'));
+        await t.pumpAndSettle();
+        expect(find.text('gemini-2.5-flash'), findsOneWidget);
+        await t.tap(find.text('gemini-2.5-flash'));
+        await t.pumpAndSettle();
+      },
+      () => MockClient((r) async {
+        expect(r.headers['Authorization'], 'Bearer gm-secret-key');
+        return http.Response(
+          '{"data":[{"id":"models/gemini-2.5-flash"},{"id":"models/imagen-3"}]}',
+          200,
+        );
+      }),
+    );
+    await t.tap(find.text('保存模型配置'));
+    await t.pumpAndSettle();
+    expect(find.text('Google（Gemini） · gemini-2.5-flash'), findsOneWidget);
+    expect(features['reply']['model'], 'gemini-2.5-flash');
+  });
   testWidgets('先输入 Key、获取可搜索的账号目录、选中后保存并回填', (t) async {
     final stored = <String, dynamic>{}, features = <String, dynamic>{};
     await openSettings(t, stored, features: features);
-    expect(find.text('未配置'), findsNWidgets(4));
+    await t.ensureVisible(find.text('回复助手'));
     await t.tap(find.text('回复助手'));
     await t.pumpAndSettle();
     expect(find.text('API Key'), findsNothing);
@@ -132,14 +190,14 @@ void main() {
     expect(stored, isEmpty);
     await t.tap(find.text('保存模型配置'));
     await t.pumpAndSettle();
-    expect(features.keys, ['reply']);
     expect(features['reply'], {
       'base': ModelProvider.openai.base,
       'key': 'fixture-openai',
       'model': 'gpt-6.2-sol',
     });
+    expect(features['provider.openai']['key'], 'fixture-openai');
     expect(find.text('OpenAI · gpt-6.2-sol'), findsOneWidget);
-    expect(find.text('未配置'), findsNWidgets(3));
+    await t.ensureVisible(find.text('回复助手'));
     await t.tap(find.text('回复助手'));
     await t.pumpAndSettle();
     await t.enterText(key, 'another');
@@ -149,7 +207,7 @@ void main() {
     expect(t.widget<CupertinoTextField>(key).controller!.text, isEmpty);
     expect(features['reply']['key'], 'fixture-openai');
   });
-  testWidgets('批处理独立配置且仅显示支持 Batch 的账号模型，原样保存快照 ID', (t) async {
+  testWidgets('整理到手帐独立配置且仅显示支持 Batch 的账号模型，原样保存快照 ID', (t) async {
     final features = <String, dynamic>{
       'memory': {
         'base': 'https://memory.example',
@@ -158,7 +216,8 @@ void main() {
       },
     };
     await openSettings(t, {}, features: features);
-    await t.tap(find.text('批处理模型'));
+    await t.ensureVisible(find.text('整理到手帐'));
+    await t.tap(find.text('整理到手帐'));
     await t.pumpAndSettle();
     expect(find.text('OpenAI'), findsOneWidget);
     await t.enterText(find.byType(CupertinoTextField), 'fixture-batch');
@@ -191,7 +250,8 @@ void main() {
     expect(features['batch']['model'], id);
     expect(features['memory']['model'], 'old');
     expect(find.text('OpenAI · $id'), findsOneWidget);
-    await t.tap(find.text('批处理模型'));
+    await t.ensureVisible(find.text('整理到手帐'));
+    await t.tap(find.text('整理到手帐'));
     await t.pumpAndSettle();
     expect(find.text(id), findsOneWidget);
   });
@@ -202,6 +262,7 @@ void main() {
       'model': 'legacy-model',
     };
     await openSettings(t, stored);
+    await t.ensureVisible(find.text('截图识别'));
     await t.tap(find.text('截图识别'));
     await t.pumpAndSettle();
     expect(find.text('OpenAI'), findsOneWidget);
@@ -239,6 +300,7 @@ void main() {
       'key': 'fixture-old',
     };
     await openSettings(t, stored);
+    await t.ensureVisible(find.text('回复助手'));
     await t.tap(find.text('回复助手'));
     await t.pumpAndSettle();
     expect(find.text('自定义兼容服务'), findsOneWidget);
@@ -291,7 +353,9 @@ void main() {
       'vision-model',
       'test-vision',
     );
-    expect(features.length, 3);
+    expect(features.containsKey('reply'), isTrue);
+    expect(features.containsKey('memory'), isTrue);
+    expect(features.containsKey('screenshot'), isTrue);
     expect(legacy['key'], 'test-old');
     expect(
       (await readConfig(ModelFeature.reply))['base'],

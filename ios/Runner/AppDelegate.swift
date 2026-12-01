@@ -8,7 +8,6 @@ import ImageIO
 @main
 @objc class AppDelegate: FlutterAppDelegate, UIDocumentPickerDelegate, PHPickerViewControllerDelegate {
   private var pending: FlutterResult?
-  private var exporting: URL?
   private let service = "letterbook.model.v1"
 
   /// Connects iOS-only features to the shared Flutter screens.
@@ -32,7 +31,7 @@ import ImageIO
         result(failure("链接无效。")); return
       }
       UIApplication.shared.open(url) { ok in if ok { result(true) } else { result(self.failure("无法打开这个链接。")) } }
-    case "pickChatScreenshots", "pickJSON", "saveJSON":
+    case "pickChatScreenshots", "pickJSON":
       guard pending == nil, let root = window?.rootViewController else {
         result(failure("请先完成当前文件操作。")); return
       }
@@ -46,20 +45,7 @@ import ImageIO
         picker.delegate = self
         root.present(picker, animated: true)
       } else {
-        let picker: UIDocumentPickerViewController
-        if call.method == "saveJSON" {
-          guard let json = call.arguments as? String else { finish(failure("备份内容无效。")); return }
-          let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
-          do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            exporting = folder
-            let file = folder.appendingPathComponent("记得-手帐备份.json")
-            try Data(json.utf8).write(to: file, options: [.atomic, .completeFileProtection])
-            picker = UIDocumentPickerViewController(forExporting: [file], asCopy: true)
-          } catch { finish(failure("无法创建备份文件。")); return }
-        } else {
-          picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json, .plainText], asCopy: true)
-        }
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.json, .plainText], asCopy: true)
         picker.delegate = self
         root.present(picker, animated: true)
       }
@@ -108,7 +94,6 @@ import ImageIO
 
   /// Reads user-selected files off the UI thread.
   func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
-    if exporting != nil { finish(true); return }
     guard let url = urls.first else { finish(nil); return }
     DispatchQueue.global(qos: .userInitiated).async {
       let access = url.startAccessingSecurityScopedResource()
@@ -148,11 +133,10 @@ import ImageIO
   /// Sends a readable error to Flutter without leaking file contents or credentials.
   private func failure(_ text: String) -> FlutterError { FlutterError(code: "device", message: text, details: nil) }
 
-  /// Completes one outstanding picker operation and removes only its private temporary export.
+  /// Completes one outstanding picker operation.
   private func finish(_ value: Any?) {
     let callback = pending
     pending = nil
-    if let folder = exporting { try? FileManager.default.removeItem(at: folder); exporting = nil }
     callback?(value)
   }
 }

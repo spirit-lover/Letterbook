@@ -45,9 +45,21 @@ final _datedSnapshot = RegExp(r'-\d{4}-\d{2}-\d{2}$');
 final _specialistModel = RegExp(
   r'(^|[/_.:-])(ocr|embeddings?|embed|rerank(?:er)?|moderation|tts|asr|stt|'
   r'transcrib(?:e|er)|transcription|whisper|realtime|codex|deep-research|'
-  r'image-(?:gen(?:eration)?|edit)|gpt-image|gpt-audio|gpt-live|computer-use|search-preview|cyber|dall-e|sora)(?=$|[/_.:-])',
+  r'image-(?:gen(?:eration)?|edit)|gpt-image|gpt-audio|gpt-live|computer-use|'
+  r'search-preview|cyber|dall-e|sora|imagen|veo|aqa|lyria|native-audio|live|robotics)(?=$|[/_.:-])',
   caseSensitive: false,
 );
+
+/// 判断是否为 Google Gemini 通用多模态对话模型（排除已由 _specialistModel 拦截的专用型号）。
+bool _isGoogleVisionChat(String id) {
+  final alias = id
+      .replaceFirst(RegExp(r'^(?:models|google)/'), '')
+      .toLowerCase();
+  // Gemini 1.5 及以上通用对话系列均原生支持图文输入与文字输出。
+  return RegExp(
+    r'^gemini-(?:1\.5|2(?:\.\d+)?|3(?:\.\d+)?|4(?:\.\d+)?|flash|pro|exp)',
+  ).hasMatch(alias);
+}
 
 /// 将服务商不同大小写的模态列表规范化；缺少信息与明确给出的空列表分别处理。
 Set<String>? _catalogTags(Object? value) => value == null
@@ -104,6 +116,11 @@ bool _supportsMultimodalChat(ModelProvider? provider, Map entry, String id) {
         .replaceFirst(RegExp(r'^openai/'), '')
         .replaceFirst(_datedSnapshot, '');
     return _openAiVisionChat.contains(alias);
+  }
+  if (provider == ModelProvider.google ||
+      (custom &&
+          (entry['owned_by'] == 'google' || id.startsWith('google/')))) {
+    return _isGoogleVisionChat(id);
   }
   if (provider == ModelProvider.deepseek ||
       (custom &&

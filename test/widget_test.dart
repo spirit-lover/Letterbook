@@ -304,7 +304,7 @@ void main() {
     ]);
   });
 
-  testWidgets('换人设保留消息，草稿不会写进聊天', (t) async {
+  testWidgets('回复页默认不聚焦，离开后清空输入框与候选，换人设保留消息且草稿不入聊', (t) async {
     await t.binding.setSurfaceSize(const Size(680, 1500));
     addTearDown(() => t.binding.setSurfaceSize(null));
     final j = await Journal.open(memory: true);
@@ -313,6 +313,11 @@ void main() {
     await t.pumpWidget(LetterApp(j));
     await t.tap(find.text('回复'));
     await t.pumpAndSettle();
+    // 进入回复页默认不聚焦任何输入框。
+    expect(
+      FocusManager.instance.primaryFocus?.context?.widget,
+      isNot(isA<EditableText>()),
+    );
     await t.enterText(find.byType(CupertinoTextField).first, '今天开了好久的会');
     await t.enterText(find.byType(CupertinoTextField).last, '回复简短一点');
     await t.pumpAndSettle();
@@ -334,11 +339,16 @@ void main() {
       await t.tap(find.text('保存'));
       await t.pumpAndSettle();
       expect(find.text('今晚早点休息'), findsOneWidget);
+      // 离开回复页（含进入本次参考）严格清空输入框、备注与候选。
       await t.tap(find.text('选择'));
       await t.pumpAndSettle();
       await t.tap(find.text('完成'));
       await t.pumpAndSettle();
       expect(find.text('编辑'), findsNothing);
+      expect(find.text('今天开了好久的会'), findsNothing);
+      expect(find.text('回复简短一点'), findsNothing);
+      await t.enterText(find.byType(CupertinoTextField).first, '刚下班有点累');
+      await t.pumpAndSettle();
       await t.tap(gen);
       await t.pumpAndSettle();
       expect(find.text('编辑'), findsNWidgets(3));
@@ -348,14 +358,21 @@ void main() {
       t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
       await t.pumpAndSettle();
       expect(find.text('编辑'), findsNothing);
+      expect(find.text('刚下班有点累'), findsNothing);
       expect(j.get(j.current, 'draft', 'reply')?['options'], isEmpty);
     }
+    await t.enterText(find.byType(CupertinoTextField).first, '待会儿再回');
+    await t.pumpAndSettle();
     await t.tap(find.text('手帐'));
     await t.pumpAndSettle();
     await t.tap(find.text('回复'));
     await t.pumpAndSettle();
-    expect(find.text('回复简短一点'), findsOneWidget);
-    expect(find.text('今天开了好久的会'), findsOneWidget);
+    // 切回回复页后输入框为空且不自动聚焦。
+    expect(find.text('待会儿再回'), findsNothing);
+    expect(
+      FocusManager.instance.primaryFocus?.context?.widget,
+      isNot(isA<EditableText>()),
+    );
     expect(j.rows(j.current, 'message'), hasLength(n));
   });
 }

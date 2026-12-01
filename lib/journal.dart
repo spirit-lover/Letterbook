@@ -3,6 +3,9 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:sqflite/sqflite.dart';
 import 'domain.dart';
+import 'memory_rules.dart';
+
+part 'journal_migration.dart';
 
 const globalScope = '';
 const builtinPersonas = [
@@ -14,13 +17,13 @@ const builtinPersonas = [
 /// 一条事务修改按档案、类型、稳定 ID 寻址。
 typedef Change = ({String scope, String kind, Doc doc});
 
-/// 统一入账、读库和恢复的记录格式，旧草稿中的候选不再进入内存或新备份。
+/// 统一入账和读库的记录格式；回复页输入框与候选均不持久化，离开即清空。
 Change change(String scope, String kind, Doc doc) => (
   scope: scope,
   kind: kind,
-  // 保留 v1 备份要求的空列表，使旧版也能读取新草稿。
   doc: kind == 'draft'
-      ? ({...doc, 'options': <Doc>[]}..remove('generatedFor'))
+      ? ({...doc, 'input': '', 'notes': '', 'options': <Doc>[]}
+          ..remove('generatedFor'))
       : doc,
 );
 
@@ -29,6 +32,8 @@ class Journal extends ChangeNotifier {
   Journal._(this.db);
   final Database? db;
   Map<String, Map<String, Map<String, Doc>>> _state = {};
+  final Map<String, List<Doc>> _orderedMessages = {};
+  final Map<String, Map<(String, String), List<Doc>>> _chatTimelines = {};
   Future<void> _queue = Future.value();
 
   /// 打开并恢复手帐，首次运行创建三个可编辑人设。
@@ -51,7 +56,7 @@ class Journal extends ChangeNotifier {
     }
     final j = Journal._(db);
     if (db != null) {
-      for (final row in await db.query('records')) {
+      for (final row in await db.query('records', orderBy: 'rowid')) {
         j._apply(
           change(
             row['scope'] as String,
@@ -59,6 +64,10 @@ class Journal extends ChangeNotifier {
             jsonDecode(row['data'] as String) as Doc,
           ),
         );
+      }
+      if (j.get('', 'setting', _upgradeMarker) == null) {
+        final upgrade = _legacyUpgrade(j);
+        await j._commit(upgrade.writes, remove: upgrade.removals);
       }
     }
     if (j.rows('', 'persona').isEmpty) {
@@ -69,14 +78,31 @@ class Journal extends ChangeNotifier {
     return j;
   }
 
-  /// 在内存索引中应用已经成功提交的记录。
+  /// 在内存索引中应用已经成功提交的记录，并在原话变更时失效对应人物的查询缓存。
   void _apply(Change c) {
     ((_state[c.scope] ??= {})[c.kind] ??= {})[c.doc['id'] as String] = c.doc;
+    if (c.kind == 'message') _invalidateMessageCaches(c.scope);
+  }
+
+  /// 清理指定人物的有序原话和会话时间线缓存，避免原话增删改后读到陈旧索引。
+  void _invalidateMessageCaches(String scope) {
+    _orderedMessages.remove(scope);
+    _chatTimelines.remove(scope);
   }
 
   /// 读取指定档案的同类记录。
   List<Doc> rows(String scope, String kind) =>
       _state[scope]?[kind]?.values.toList() ?? [];
+
+  /// 返回按真实时间稳定排序的原话只读列表并按人物缓存，避免搜索和重绘时重复全量排序。
+  List<Doc> orderedMessages(String who) => _orderedMessages.putIfAbsent(who, () {
+    final messages = rows(who, 'message').indexed.toList();
+    messages.sort((a, b) {
+      final byTime = str(a.$2['time']).compareTo(str(b.$2['time']));
+      return byTime == 0 ? a.$1.compareTo(b.$1) : byTime;
+    });
+    return List.unmodifiable([for (final (_, message) in messages) message]);
+  });
 
   /// 在指定档案内解析引用，禁止意外跨人物匹配。
   Doc? get(String scope, String kind, String id) => _state[scope]?[kind]?[id];
@@ -93,25 +119,44 @@ class Journal extends ChangeNotifier {
   Future<void> save(List<Change> changes) => _serial(() => _commit(changes));
 
   /// 写数据库和内存索引；恢复时在同一事务中替换。
-  Future<void> _commit(List<Change> items, {bool replace = false}) async {
+  Future<void> _commit(
+    List<Change> items, {
+    bool replace = false,
+    List<Change> remove = const [],
+  }) async {
     if (db != null) {
       await db!.transaction((tx) async {
         if (replace) await tx.delete('records');
         final batch = tx.batch();
         for (final c in items) {
-          batch.insert('records', {
-            'scope': c.scope,
-            'kind': c.kind,
-            'id': c.doc['id'],
-            'data': jsonEncode(c.doc),
-          }, conflictAlgorithm: ConflictAlgorithm.replace);
+          // 更新摘要或旧库迁移时保留行序，使重开的列表与内存中一致。
+          batch.rawInsert(
+            'INSERT INTO records(scope,kind,id,data) VALUES(?,?,?,?) '
+            'ON CONFLICT(scope,kind,id) DO UPDATE SET data=excluded.data',
+            [c.scope, c.kind, c.doc['id'], jsonEncode(c.doc)],
+          );
+        }
+        for (final c in remove) {
+          batch.delete(
+            'records',
+            where: 'scope=? AND kind=? AND id=?',
+            whereArgs: [c.scope, c.kind, c.doc['id']],
+          );
         }
         await batch.commit(noResult: true);
       });
     }
-    if (replace) _state = {};
+    if (replace) {
+      _state = {};
+      _orderedMessages.clear();
+      _chatTimelines.clear();
+    }
     for (final c in items) {
       _apply(c);
+    }
+    for (final c in remove) {
+      _state[c.scope]?[c.kind]?.remove(c.doc['id']);
+      if (c.kind == 'message') _invalidateMessageCaches(c.scope);
     }
     notifyListeners();
   }
@@ -130,18 +175,18 @@ class Journal extends ChangeNotifier {
     change('', 'setting', {'id': 'current', 'value': id}),
   ]);
 
-  /// 分人物保存输入、人设和参考资料，候选回复仅由页面持有。
+  /// 分人物保存人设和参考资料，输入框内容、截图及候选回复均不持久化。
   Future<void> saveDraft(String who, Doc fields) => _serial(() async {
     if (get('', 'person', who) == null) return;
     final draft = {
       'id': 'reply',
-      'input': '',
-      'notes': '',
       'persona': 'direct',
       'context': <String>[],
       'memories': <String>[],
       ...?get(who, 'draft', 'reply'),
       ...fields,
+      'input': '',
+      'notes': '',
     };
     await _commit([change(who, 'draft', draft)]);
   });
@@ -265,7 +310,19 @@ class Journal extends ChangeNotifier {
     final allowed = {for (final m in selected) m['id']: m};
     final memories = {for (final f in rows(who, 'memory')) f['id']: f};
     final changes = <Change>[];
-    for (final p in proposals) {
+    // 模型可能逆序返回；先处理较早原话，后续事件引用才能解析到本地记录。
+    final ordered =
+        proposals
+            .where((p) => allowed.containsKey(p['source']))
+            .indexed
+            .toList()
+          ..sort((a, b) {
+            final byTime = timeValue(
+              allowed[a.$2['source']]!['time'],
+            ).compareTo(timeValue(allowed[b.$2['source']]!['time']));
+            return byTime == 0 ? a.$1.compareTo(b.$1) : byTime;
+          });
+    for (final (_, p) in ordered) {
       final m = allowed[p['source']],
           quote = str(p['quote']),
           summary = str(p['summary']).trim(),
@@ -281,47 +338,49 @@ class Journal extends ChangeNotifier {
       if (get(who, 'message', m['id']) == null) continue;
       // 标题和卡片描述是分享内容；个人喜好需要独立发言作为依据。
       if (m['share'] == true) continue;
-      final same = memories.values
-          .where(
-            (f) =>
-                f['speaker'] == m['speaker'] &&
-                f['topic'] == p['topic'] &&
-                f['slot'] == slot,
-          )
-          .toList();
+      final fields = memoryFields(p, m);
+      if (fields['kind'] == 'feeling') continue;
+      final candidate = <String, dynamic>{
+        ...fields,
+        'speaker': m['speaker'],
+        'topic': isHealthMemory(fields) ? topics[4] : p['topic'],
+        'slot': slot,
+        'sources': [m['id']],
+        'direct': p['clear'] == true && p['subject'] == 'speaker',
+        'locked': false,
+      };
       // 锁定的源句不因模型改写标题、槽位或摘要而复活。
       if (memories.values.any(
-        (f) => f['locked'] == true && (f['sources'] as List).contains(m['id']),
+        (f) =>
+            f['locked'] == true &&
+            ((f['sources'] as List).contains(m['id']) ||
+                (f['reviewedSources'] as List? ?? []).contains(m['id'])),
       )) {
         continue;
       }
-      // 同一条原话同一主题的措辞变化，不应制造新的矛盾或重复条目。
-      if (same.any((f) => (f['sources'] as List).contains(m['id']))) {
+      final same = memories.values
+          .where((f) => sameMemoryMatter(f, candidate))
+          .toList();
+      if (same.any(
+        (f) =>
+            (f['sources'] as List).contains(m['id']) ||
+            (f['eventSources'] as List? ?? []).contains(m['id']),
+      )) {
         continue;
       }
-      final matches = same.where((f) => f['summary'] == summary).toList();
-      final previous = matches.firstOrNull;
-      if (previous?['locked'] == true || previous?['status'] == 'ignored') {
-        continue;
-      }
-      final conflict = same.any(
-        (f) => f['summary'] != summary && f['status'] == 'saved',
-      );
-      final uncertain =
-          p['clear'] != true || p['subject'] != 'speaker' || conflict;
-      final f = <String, dynamic>{
-        'id': previous?['id'] ?? uid(),
-        'speaker': m['speaker'],
-        'topic': p['topic'],
-        'slot': slot,
-        'summary': summary,
-        'sources': {
-          ...?((previous?['sources'] as List?)?.cast<String>()),
-          m['id'] as String,
-        }.toList(),
-        'status': previous?['status'] ?? (uncertain ? 'pending' : 'saved'),
-        'locked': false,
-      };
+      final f = isHealthMemory(candidate)
+          ? _archiveEvent(
+              who,
+              candidate,
+              m,
+              str(p['episode'] ?? 'unspecified'),
+              same,
+              m['reply'] != '' && m['reply'] != null
+                  ? m['reply']
+                  : p['continuesSource'],
+            )
+          : _archiveFact(who, candidate, m, same);
+      if (f == null) continue;
       memories[f['id']] = f;
       changes.add(change(who, 'memory', f));
     }
@@ -332,123 +391,346 @@ class Journal extends ChangeNotifier {
     await _commit(changes);
   });
 
-  /// 明确选择某个值后，旧值仍能在详情里追溯。
-  Future<void> review(String who, Doc f, String status, String summary) {
-    final updates = <Change>[];
-    if (f['status'] == 'pending' && status == 'saved') {
-      for (final old in rows(who, 'memory').where(
-        (v) =>
-            v['id'] != f['id'] &&
-            v['speaker'] == f['speaker'] &&
-            v['topic'] == f['topic'] &&
-            v['slot'] == f['slot'] &&
-            v['status'] == 'saved',
-      )) {
-        updates.add(
-          change(who, 'memory', {...old, 'status': 'past', 'locked': true}),
-        );
-      }
+  /// 返回某条记忆最新的真实原话，兼容旧记录中的多个来源。
+  Doc _latest(String who, Doc f) => (f['sources'] as List)
+      .map((id) => get(who, 'message', id)!)
+      .reduce((a, b) => compareEvidence(a, b) >= 0 ? a : b);
+
+  /// 同义事实仅更新最新依据。推测或转述独立待确认，不能替换本人的陈述。
+  Doc? _archiveFact(String who, Doc candidate, Doc m, List<Doc> same) {
+    final direct = candidate['direct'] == true;
+    final equal = same.where(
+      (f) => (f['meaning'] ?? f['summary']) == candidate['meaning'],
+    );
+    if (equal.any(
+      (f) =>
+          f['status'] == 'ignored' &&
+          (f['direct'] == null || f['direct'] == direct),
+    )) {
+      return null;
     }
-    return save([
-      ...updates,
-      change(who, 'memory', {
-        ...f,
-        'status': status,
-        'summary': summary,
-        'locked': true,
-      }),
-    ]);
+    final match = direct
+        ? equal
+              .where(
+                (f) =>
+                    f['status'] != 'past' &&
+                    (f['direct'] ?? (f['status'] == 'saved')) == direct,
+              )
+              .firstOrNull
+        : null;
+    if (match != null) {
+      if (compareEvidence(m, _latest(who, match)) <= 0) return null;
+      if (match['locked'] == true) {
+        return {
+          ...match,
+          'reviewedSources': match['reviewedSources'] ?? match['sources'],
+          'sources': [m['id']],
+        };
+      }
+      return {...match, ...candidate, 'id': match['id']};
+    }
+    final conflict = same.any((f) => f['status'] == 'saved');
+    // 晚到的旧原话不能把已经人工替换的历史说法重新送回确认队列。
+    if (equal.any((f) => f['status'] == 'past') &&
+        same.any(
+          (f) =>
+              f['status'] == 'saved' &&
+              compareEvidence(m, _latest(who, f)) <= 0,
+        )) {
+      return null;
+    }
+    return {
+      ...candidate,
+      'id': uid(),
+      'status': direct && !conflict ? 'saved' : 'pending',
+    };
   }
 
-  /// 只导出白名单数据类型，Keychain 和端点配置均不进入文件。
-  String backup() => jsonEncode({
-    'format': 'letterbook',
-    'version': 1,
-    'records': [
-      for (final s in _state.entries)
-        for (final k in s.value.entries)
-          for (final d in k.value.values)
-            if (k.key != 'setting' || d['id'] == 'current')
-              {'scope': s.key, 'kind': k.key, 'doc': d},
-    ],
+  /// 起始日、直接回复或明确延续可以关联同一次事件；没有锚点时交给用户判断。
+  Doc? _archiveEvent(
+    String who,
+    Doc candidate,
+    Doc m,
+    String relation,
+    List<Doc> same,
+    String? linkedSource,
+  ) {
+    final event = {...candidate, 'relation': relation};
+    final direct = candidate['direct'] == true;
+    final start = candidate['startedOn'];
+    final known = same
+        .where((f) => f['direct'] != false && f['status'] != 'past')
+        .toList();
+    final saved = known.where((f) => f['status'] == 'saved').toList();
+    Doc? match;
+    if (direct && relation != 'separate') {
+      final linked = known.where(
+        (f) =>
+            linkedSource != null &&
+            relation == 'continuing' &&
+            ((f['eventSources'] as List? ?? []).contains(linkedSource) ||
+                (f['sources'] as List).contains(linkedSource) ||
+                (f['reviewedSources'] as List? ?? []).contains(linkedSource)) &&
+            (start == null ||
+                f['startedOn'] == null ||
+                start == f['startedOn']),
+      );
+      final anchored = linked.isNotEmpty
+          ? linked
+          : known.where((f) => start != null && start == f['startedOn']);
+      if (anchored.length == 1) match = anchored.single;
+      if (match == null &&
+          relation == 'continuing' &&
+          linkedSource == null &&
+          start == null &&
+          str(m['time']).isNotEmpty) {
+        final prior = _priorMessage(who, m)?['id'];
+        final earlier = known.where(
+          (f) =>
+              (f['sources'] as List).contains(prior) ||
+              (f['eventSources'] as List? ?? []).contains(prior),
+        );
+        if (earlier.length == 1) {
+          match = earlier.single;
+        }
+      }
+      // 先整理了“这次还没好”，随后才补导起始原话，也可以建立同一次关系。
+      if (match == null &&
+          relation == 'new' &&
+          saved.length == 1 &&
+          known.length == 1) {
+        final later = saved.single;
+        if (later['relation'] == 'continuing' &&
+            later['startedOn'] == null &&
+            _priorMessage(who, _latest(who, later))?['id'] == m['id']) {
+          match = later;
+        }
+      }
+    }
+    if (match != null) {
+      if (match['status'] == 'ignored') return null;
+      final newer = compareEvidence(m, _latest(who, match)) > 0;
+      return {
+        ...match,
+        // 详情只展示最新原话。事件成员 ID 用于重试去重和后续明确引用。
+        'eventSources': {
+          ...?match['eventSources'] as List?,
+          ...match['sources'],
+          m['id'],
+        }.toList(),
+        if (newer && match['locked'] != true) ...candidate,
+        if (newer && match['locked'] == true) ...{
+          'reviewedSources': match['reviewedSources'] ?? match['sources'],
+          'sources': [m['id']],
+        },
+        'startedOn': ?start,
+        if (relation == 'new' &&
+            !['new', 'separate'].contains(match['relation'])) ...{
+          'relation': relation,
+        },
+      };
+    }
+    final newDate =
+        start != null && known.every((f) => f['startedOn'] != start);
+    final independent =
+        relation == 'separate' ||
+        relation == 'new' && (start == null || newDate) ||
+        newDate && known.every((f) => f['startedOn'] != null);
+    return {
+      ...event,
+      'id': uid(),
+      'status': direct && (known.isEmpty || independent) ? 'saved' : 'pending',
+    };
+  }
+
+  /// 按会话分组并按证据顺序懒加载时间线索引，用于将前驱原话查找从 O(N) 降为 O(log K)。
+  Map<(String, String), List<Doc>> _timelinesFor(String who) =>
+      _chatTimelines.putIfAbsent(who, () {
+        final grouped = <(String, String), List<Doc>>{};
+        for (final m in rows(who, 'message')) {
+          if (str(m['time']).isEmpty) continue;
+          final key = (str(m['platform']), str(m['chat']));
+          (grouped[key] ??= []).add(m);
+        }
+        for (final list in grouped.values) {
+          list.sort(compareEvidence);
+        }
+        return grouped;
+      });
+
+  /// 仅用同会话中紧邻的上下文解析“这次还没好”，不按间隔天数划分事件。
+  Doc? _priorMessage(String who, Doc next) {
+    if (str(next['time']).isEmpty) return null;
+    final timeline =
+        _timelinesFor(who)[(str(next['platform']), str(next['chat']))];
+    if (timeline == null || timeline.isEmpty) return null;
+    // 在有序会话时间线中二分定位最后一个严格早于 next 的原话，与线性扫描语义完全一致。
+    var lo = 0, hi = timeline.length;
+    while (lo < hi) {
+      final mid = (lo + hi) >> 1;
+      if (compareEvidence(timeline[mid], next) < 0) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo > 0 ? timeline[lo - 1] : null;
+  }
+
+  /// 单条采用、忽略和修订与批处理共享串行事务，防止用过期详情覆盖新决定。
+  Future<void> review(String who, Doc f, String status, String summary) =>
+      _review(who, [f['id']], status, edit: summary, expected: f);
+
+  /// 批量处理当前档案的待确认 ID，所有校验和写入都在同一个队列操作中。
+  Future<void> reviewPending(String who, Iterable<String> ids, String status) =>
+      _review(who, ids.toSet().toList(), status);
+
+  /// 用户明确关联两条健康记录后，保留目标 ID、已知开始日及最新原话。
+  Future<void> mergePendingEvent(
+    String who,
+    Doc pending,
+    Doc target,
+  ) => _serial(() async {
+    if (!identical(get(who, 'memory', pending['id']), pending) ||
+        !identical(get(who, 'memory', target['id']), target) ||
+        pending['status'] != 'pending' ||
+        target['status'] != 'saved' ||
+        !isHealthMemory(pending) ||
+        !sameMemoryMatter(pending, target)) {
+      throw const FormatException('事件已经更新，请重新选择。');
+    }
+    final latest = _latest(who, pending);
+    final newer = compareEvidence(latest, _latest(who, target)) > 0;
+    final start = target['startedOn'] ?? pending['startedOn'];
+    await _commit(
+      [
+        change(who, 'memory', {
+          ...target,
+          if (newer && target['locked'] != true) 'summary': pending['summary'],
+          'startedOn': ?start,
+          'sources': [if (newer) latest['id'] else _latest(who, target)['id']],
+          'reviewedSources': {
+            ...?target['reviewedSources'] as List?,
+            ...target['sources'],
+            ...pending['sources'],
+            ...?pending['eventSources'] as List?,
+          }.toList(),
+          'locked': true,
+          'direct': true,
+        }),
+      ],
+      remove: [change(who, 'memory', pending)],
+    );
   });
 
-  /// 完整检查格式及引用，再一次性恢复；错误不会破坏已有档案。
-  Future<void> restore(String input) async {
-    final root = jsonDecode(input);
-    if (root is! Map ||
-        root['format'] != 'letterbook' ||
-        root['version'] != 1 ||
-        root['records'] is! List) {
-      throw const FormatException('不是支持的手帐备份。');
-    }
-    final items = <Change>[], keys = <String>{};
-    for (final r in root['records']) {
-      if (r is! Map ||
-          r['scope'] is! String ||
-          r['kind'] is! String ||
-          r['doc'] is! Doc) {
-        throw const FormatException('备份记录损坏。');
+  /// 批量采用前给出可定位的冲突项；健康事件可以逐次独立采用。
+  String? reviewConflict(Iterable<Doc> items) {
+    final seen = <(String, String, String), Doc>{};
+    for (final f in items.where((f) => !isHealthMemory(f))) {
+      final key = (
+        str(f['speaker']),
+        str(f['topic']),
+        str(f['item'] ?? f['slot']),
+      );
+      final previous = seen[key];
+      if (previous != null &&
+          (previous['meaning'] ?? previous['summary']) !=
+              (f['meaning'] ?? f['summary'])) {
+        return '${f['speaker']} · ${f['topic']} · ${key.$3}：“${previous['summary']}”和“${f['summary']}”。请只选其中一条采用。';
       }
-      final String s = r['scope'], k = r['kind'];
-      final Doc d = r['doc'];
-      if (d['id'] is! String ||
-          str(d['id']).isEmpty ||
-          !(s.isEmpty
-                  ? ['person', 'persona', 'setting', 'mapping']
-                  : ['message', 'memory', 'draft'])
-              .contains(k) ||
-          !keys.add(jsonEncode([s, k, d['id']]))) {
-        throw const FormatException('备份含有未知或重复记录。');
-      }
-      items.add(change(s, k, d));
+      seen[key] = f;
     }
-    bool exists(String s, String k, Object? id) =>
-        keys.contains(jsonEncode([s, k, id]));
-    for (final c in items) {
-      final d = c.doc;
-      if (c.scope.isNotEmpty && !exists('', 'person', c.scope)) {
-        throw const FormatException('人物档案缺失。');
-      }
-      final valid = switch (c.kind) {
-        'person' => d['name'] is String,
-        'persona' => d['name'] is String && d['instruction'] is String,
-        'setting' => d['id'] == 'current' && exists('', 'person', d['value']),
-        'mapping' => exists('', 'person', d['person']) && d['self'] is String,
-        'message' =>
-          [me, her].contains(d['speaker']) &&
-              platforms.contains(d['platform']) &&
-              d['text'] is String &&
-              d['chat'] is String &&
-              d['time'] is String,
-        'memory' =>
-          topics.contains(d['topic']) &&
-              [me, her].contains(d['speaker']) &&
-              d['summary'] is String &&
-              d['slot'] is String &&
-              ['saved', 'past', 'ignored', 'pending'].contains(d['status']) &&
-              d['sources'] is List &&
-              (d['sources'] as List).isNotEmpty &&
-              (d['sources'] as List).every(
-                (id) => exists(c.scope, 'message', id),
-              ),
-        'draft' =>
-          d['input'] is String &&
-              (!d.containsKey('notes') || d['notes'] is String) &&
-              d['persona'] is String &&
-              [
-                d['context'],
-                d['memories'],
-              ].every((v) => v is List && v.every((id) => id is String)),
-        _ => false,
-      };
-      if (!valid) throw const FormatException('备份字段或证据引用不完整。');
-    }
-    if (!items.any((c) => c.kind == 'persona') ||
-        (items.any((c) => c.kind == 'person') &&
-            !exists('', 'setting', 'current'))) {
-      throw const FormatException('备份缺少必要设置。');
-    }
-    await _serial(() => _commit(items, replace: true));
+    return null;
   }
+
+  /// 读取最新状态后一次提交；只有采用普通事实的替代说法时才将原值转为历史。
+  Future<void> _review(
+    String who,
+    List<String> ids,
+    String status, {
+    String? edit,
+    Doc? expected,
+  }) => _serial(() async {
+    final selected = <Doc>[];
+    for (final id in ids) {
+      final f = get(who, 'memory', id);
+      if (f == null ||
+          (expected == null
+              ? f['status'] != 'pending'
+              : !identical(expected, f))) {
+        throw const FormatException('所选记忆已经更新，请重新选择。');
+      }
+      selected.add(f);
+    }
+    if (!['saved', 'ignored'].contains(status) || ids.isEmpty) {
+      throw const FormatException('请选择要处理的记忆。');
+    }
+    final conflict = status == 'saved' ? reviewConflict(selected) : null;
+    if (conflict != null) throw FormatException(conflict);
+    final writes = <Change>[];
+    final removed = <Change>[], redirect = <String, String?>{};
+    final saved = {
+      for (final f in rows(who, 'memory').where((f) => f['status'] == 'saved'))
+        f['id']: f,
+    };
+    for (final f in selected) {
+      if (f['status'] == 'pending' && status == 'saved' && !isHealthMemory(f)) {
+        final same = saved.values.where((o) => sameMemoryMatter(f, o)).toList();
+        final meaning = edit != null && edit != f['summary']
+            ? edit
+            : f['meaning'] ?? f['summary'];
+        final equal = same
+            .where((o) => (o['meaning'] ?? o['summary']) == meaning)
+            .firstOrNull;
+        if (equal != null) {
+          final latest = _latest(who, f), prior = _latest(who, equal);
+          final merged = {
+            ...equal,
+            'locked': true,
+            'direct': true,
+            'sources': [
+              compareEvidence(latest, prior) > 0 ? latest['id'] : prior['id'],
+            ],
+            'reviewedSources': {
+              ...?equal['reviewedSources'] as List?,
+              ...equal['sources'],
+              ...f['sources'],
+            }.toList(),
+          };
+          writes.add(change(who, 'memory', merged));
+          saved[equal['id']] = merged;
+          redirect[str(f['id'])] = str(equal['id']);
+          removed.add(change(who, 'memory', f));
+          continue;
+        }
+        for (final old in same) {
+          saved.remove(old['id']);
+          writes.add(
+            change(who, 'memory', {...old, 'status': 'past', 'locked': true}),
+          );
+        }
+      }
+      writes.add(
+        change(who, 'memory', {
+          ...f,
+          'status': status,
+          'locked': true,
+          'reviewedSources': {
+            ...?f['reviewedSources'] as List?,
+            ...f['sources'],
+          }.toList(),
+          if (status == 'saved') 'direct': true,
+          if (edit != null && edit != f['summary']) ...{
+            'summary': edit,
+            'meaning': edit,
+          },
+        }),
+      );
+      if (status == 'saved') saved[f['id']] = writes.last.doc;
+    }
+    await _commit([
+      ...writes,
+      ..._remapDrafts(this, who, redirect),
+    ], remove: removed);
+  });
 }

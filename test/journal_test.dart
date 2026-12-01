@@ -199,23 +199,7 @@ void main() {
     ]);
     expect(j.rows(who, 'memory')[1]['summary'], '近期无糖');
   });
-  test('备份还原及损坏备份回滚，密钥不进入备份', () async {
-    final j = await Journal.open(memory: true);
-    await j.addPerson('禾');
-    final who = j.current;
-    final m = manualMessage('小红书', her, '分享', url: 'https://example.org');
-    await j.importMessages(who, [m]);
-    final file = j.backup();
-    await j.addPerson('棠');
-    await j.restore(file);
-    expect(j.current, who);
-    expect(j.backup(), file);
-    final broken = jsonDecode(file);
-    (broken['records'] as List).removeWhere((r) => r['kind'] == 'message');
-    await expectLater(j.restore(jsonEncode(broken)), throwsFormatException);
-    expect(j.backup(), file);
-  });
-  test('SQLite 关闭重开仍有原话，备份还原持久化', () async {
+  test('SQLite 关闭重开仍有原话与人物档案', () async {
     sqfliteFfiInit();
     final factory = databaseFactoryFfi;
     final dir = await Directory.systemTemp.createTemp('letterbook-test-');
@@ -225,13 +209,10 @@ void main() {
       await a.addPerson('禾');
       final p = a.current;
       await a.importMessages(p, [manualMessage('微信', me, '我订位')]);
-      final backup = a.backup();
       await a.db!.close();
       final b = await Journal.open(factory: factory);
       expect(b.current, p);
       expect(b.rows(p, 'message').single['text'], '我订位');
-      await b.addPerson('另一个人');
-      await b.restore(backup);
       expect(b.rows('', 'person').length, 1);
       await b.db!.close();
     } finally {
@@ -326,42 +307,35 @@ void main() {
     );
     expect(j.get(who, 'message', comment['id'])?['reply'], card['id']);
   });
-  test('按人物保留输入和备注，旧备份中的候选不会再次导出', () async {
+  test('按人物保留人设和参考资料，输入框、备注及候选不持久化', () async {
     final j = await Journal.open(memory: true);
     await j.addPerson('甲');
     final a = j.current;
-    await j.saveDraft(a, {'input': '第一句话'});
+    await j.saveDraft(a, {
+      'input': '第一句话',
+      'notes': '希望轻松一点',
+      'persona': 'warm',
+      'context': ['m1'],
+    });
     await j.addPerson('乙');
-    await j.saveDraft(a, {'input': '我后来改过的输入'});
-    await j.saveDraft(a, {'notes': '希望轻松一点'});
-    expect(j.get(a, 'draft', 'reply')?['input'], '我后来改过的输入');
+    final draft = j.get(a, 'draft', 'reply')!;
+    expect(draft['input'], isEmpty);
+    expect(draft['notes'], isEmpty);
+    expect(draft['options'], isEmpty);
+    expect(draft['persona'], 'warm');
+    expect(draft['context'], ['m1']);
     expect(j.get(j.current, 'draft', 'reply'), isNull);
     expect(j.rows(a, 'message'), isEmpty);
-    final backup = j.backup();
-    final legacy = jsonDecode(backup);
-    final draft = legacy['records'].singleWhere(
-      (r) => r['kind'] == 'draft',
-    )['doc'];
-    draft['options'] = [
-      {'label': '接话', 'text': '收到'},
-    ];
-    draft['generatedFor'] = '第一句话';
-    await j.restore(jsonEncode(legacy));
-    expect(j.backup(), backup);
-    draft.remove('notes');
-    await j.restore(jsonEncode(legacy));
-    expect(j.get(a, 'draft', 'reply')?['options'], isEmpty);
-    expect(j.get(a, 'draft', 'reply')?['input'], '我后来改过的输入');
   });
-  test('同一事实合并两个来源，手动录入可直接入册', () async {
+  test('同一事实只留最新来源，手动录入可直接入册', () async {
     final j = await Journal.open(memory: true);
     await j.addPerson('禾');
     final p = j.current;
-    final a = manualMessage('微信', her, '我习惯少糖'),
-        b = manualMessage('抖音', her, '我习惯少糖');
+    final a = manualMessage('微信', her, '我习惯少糖', time: '2026-11-01'),
+        b = manualMessage('抖音', her, '我习惯少糖', time: '2026-11-02');
     await j.importMessages(p, [a, b]);
     await j.archive(p, [a, b], [proposal(a, '少糖'), proposal(b, '少糖')]);
-    expect(j.rows(p, 'memory').single['sources'], [a['id'], b['id']]);
+    expect(j.rows(p, 'memory').single['sources'], [b['id']]);
     await j.importMessages(p, [
       manualMessage('小红书', me, '星期天见'),
     ], manualTopic: topics[3]);
@@ -395,6 +369,14 @@ void main() {
           body['response_format']['json_schema']['schema']['properties']['facts']['items']['properties'];
       expect(fields['source']['enum'], ['m1']);
       expect(fields['topic']['enum'], topics.take(5).toList());
+      expect(
+        fields['kind']['enum'],
+        containsAll(['feeling', 'period', 'illness', 'symptom', 'fact']),
+      );
+      expect(
+        fields['episode']['enum'],
+        containsAll(['new', 'continuing', 'unspecified']),
+      );
       final result = {
         'facts': [
           {
@@ -448,5 +430,115 @@ void main() {
         throwsFormatException,
       );
     }
+  });
+  test('原话有序缓存会按变更失效，会话时间线索引在补导后仍可匹配紧邻续述', () async {
+    final j = await Journal.open(memory: true);
+    await j.addPerson('禾');
+    final who = j.current;
+    final m2 = manualMessage('微信', her, '今天还在发烧', time: '2026-11-02T09:00:00Z');
+    final m1 = manualMessage('微信', her, '昨天开始发烧', time: '2026-11-01T09:00:00Z');
+    final otherChat = {
+      ...manualMessage('抖音', her, '无关消息', time: '2026-11-01T12:00:00Z'),
+      'chat': 'douyin-1',
+    };
+    await j.importMessages(who, [m2, otherChat]);
+    final firstRead = j.orderedMessages(who);
+    expect(identical(firstRead, j.orderedMessages(who)), true);
+    expect(firstRead.map((m) => m['id']), [otherChat['id'], m2['id']]);
+    // 先归档后续续述，再补导同会话紧邻的起始原话，验证时间线索引能正确失效并关联。
+    await j.archive(who, [m2], [
+      {
+        'source': m2['id'],
+        'quote': m2['text'],
+        'topic': topics[4],
+        'slot': '发烧',
+        'summary': '仍在发烧',
+        'meaning': '发烧',
+        'kind': 'symptom',
+        'episode': 'continuing',
+        'startedOn': '',
+        'subject': 'speaker',
+        'clear': true,
+      },
+    ]);
+    await j.importMessages(who, [m1]);
+    final secondRead = j.orderedMessages(who);
+    expect(identical(firstRead, secondRead), false);
+    expect(secondRead.map((m) => m['id']), [m1['id'], otherChat['id'], m2['id']]);
+    await j.archive(who, [m1], [
+      {
+        'source': m1['id'],
+        'quote': m1['text'],
+        'topic': topics[4],
+        'slot': '发烧',
+        'summary': '开始发烧',
+        'meaning': '发烧',
+        'kind': 'symptom',
+        'episode': 'new',
+        'startedOn': '2026-11-01',
+        'subject': 'speaker',
+        'clear': true,
+      },
+    ]);
+    final saved = j.rows(who, 'memory').single;
+    expect(saved['status'], 'saved');
+    expect(saved['startedOn'], '2026-11-01');
+    expect(saved['sources'], [m2['id']]);
+  });
+  test('4000 条 WeFlow JSON 导入、有序缓存、搜索与分批整理全流程顺畅', () async {
+    const total = 4000;
+    final raw = {
+      'session': {
+        'accountId': 'wx-friend-4k',
+        'type': '私聊',
+        'displayName': '小禾',
+      },
+      'messages': [
+        for (var i = 0; i < total; i++)
+          {
+            'platformMessageId': '90000000000000${i.toString().padLeft(5, '0')}',
+            'senderUsername': i.isEven ? 'wx-friend-4k' : 'wx-self',
+            'senderDisplayName': i.isEven ? '小禾' : '我',
+            'isSend': i.isEven ? 0 : 1,
+            'content': i == 1999 ? '我喜欢喝桂花乌龙三分糖' : '日常聊天记录第 $i 条',
+            'createTime': 1760000000 + i * 60,
+          },
+      ],
+    };
+    final watch = Stopwatch()..start();
+    final chats = parseExport(jsonEncode(raw));
+    expect(chats, hasLength(1));
+    final resolved = chats.single.resolve('wx-self');
+    expect(resolved, hasLength(total));
+
+    final j = await Journal.open(memory: true);
+    await j.addPerson('小禾');
+    final who = j.current;
+    final added = await j.importMessages(
+      who,
+      resolved,
+      mapping: {'id': chats.single.key, 'self': 'wx-self', 'person': who},
+    );
+    expect(added, total);
+    // 重复导入 4000 条应完全去重。
+    expect(await j.importMessages(who, resolved), 0);
+
+    final ordered1 = j.orderedMessages(who);
+    final ordered2 = j.orderedMessages(who);
+    expect(ordered1, hasLength(total));
+    expect(identical(ordered1, ordered2), isTrue);
+
+    final groups = organizeGroups(ordered1);
+    expect(groups, hasLength(400));
+    expect(groups.fold<int>(0, (s, g) => s + g.length), total);
+
+    final hit = ordered1.singleWhere(
+      (m) => str(m['text']).toLowerCase().contains('桂花乌龙'),
+    );
+    await j.archive(who, [hit], [proposal(hit, '喜欢喝桂花乌龙三分糖')]);
+    expect(j.rows(who, 'memory').single['summary'], '喜欢喝桂花乌龙三分糖');
+    watch.stop();
+    // 确认 4000 条导入 + 去重 + 排序缓存 + 400 批拆分总耗时处于秒级内。
+    expect(watch.elapsedMilliseconds, lessThan(5000));
   });
 }

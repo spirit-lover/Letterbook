@@ -4,6 +4,7 @@ import 'package:flutter/foundation.dart' show kIsWeb;
 import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'domain.dart';
+import 'memory_rules.dart';
 import 'device.dart'
     if (dart.library.js_interop) 'browser_model_settings.dart'
     as config_store;
@@ -15,6 +16,10 @@ part 'batch_api.dart';
 /// 预设只定义厂家地址；模型 ID 来自对应账号的模型目录。
 enum ModelProvider {
   openai('OpenAI', 'https://api.openai.com/v1'),
+  google(
+    'Google（Gemini）',
+    'https://generativelanguage.googleapis.com/v1beta/openai',
+  ),
   deepseek('DeepSeek', 'https://api.deepseek.com'),
   qwen('阿里云百炼（北京）', 'https://dashscope.aliyuncs.com/compatible-mode/v1'),
   custom('自定义兼容服务', '');
@@ -45,10 +50,76 @@ enum ModelFeature {
   screenshot('截图识别'),
   memory('记忆整理'),
   reply('回复助手'),
-  batch('批处理模型');
+  batch('整理到手帐');
 
   const ModelFeature(this.label);
   final String label;
+}
+
+/// 当前实际生效并在设置页展示的功能列表（移除已废弃的独立记忆整理入口）。
+const activeModelFeatures = [
+  ModelFeature.screenshot,
+  ModelFeature.reply,
+  ModelFeature.batch,
+];
+
+/// 服务商凭据持久化键名，与功能级配置隔离保存在 Keychain / sessionStorage。
+String _providerSlot(ModelProvider provider) => 'provider.${provider.name}';
+
+/// 读取某服务商已保存的 API Key（自定义服务同时包含 base）；若未单独存过则兼容回退旧功能配置。
+Future<Doc> readProviderConfig(ModelProvider provider) async {
+  final raw = await config_store.readModelSettings(_providerSlot(provider));
+  if (raw != null && raw.isNotEmpty) {
+    final doc = jsonDecode(raw) as Doc;
+    if (str(doc['key']).isNotEmpty || provider == ModelProvider.custom) {
+      return {
+        'base': provider == ModelProvider.custom
+            ? str(doc['base'])
+            : provider.base,
+        'key': str(doc['key']),
+      };
+    }
+  }
+  // 兼容升级前按功能分散保存的密钥，减少用户重复录入。
+  for (final feature in [
+    if (provider == ModelProvider.openai) ModelFeature.batch,
+    ModelFeature.reply,
+    ModelFeature.screenshot,
+    ModelFeature.memory,
+  ]) {
+    final legacy = await readConfig(feature);
+    if (str(legacy['key']).isNotEmpty &&
+        ModelProvider.fromBase(str(legacy['base'])) == provider) {
+      return {
+        'base': provider == ModelProvider.custom
+            ? str(legacy['base'])
+            : provider.base,
+        'key': str(legacy['key']),
+      };
+    }
+  }
+  return {'base': provider.base, 'key': ''};
+}
+
+/// 保存或清空单个服务商的 API Key（自定义服务须校验有效 HTTPS 基础地址）。
+Future<void> writeProviderConfig(
+  ModelProvider provider,
+  String key, {
+  String? customBase,
+}) async {
+  final trimmedKey = key.trim();
+  final base = provider == ModelProvider.custom
+      ? (customBase ?? '').trim()
+      : provider.base;
+  if (trimmedKey.isEmpty) {
+    await config_store.saveModelSettings(_providerSlot(provider), '');
+    return;
+  }
+  modelUri(base);
+  await config_store.saveModelSettings(
+    _providerSlot(provider),
+    jsonEncode({'base': base, 'key': trimmedKey}),
+  );
 }
 
 /// 从当前平台的系统选图器取得 JPEG，不保存原图或把它加入聊天记录。
@@ -101,6 +172,15 @@ Future<void> writeConfig(
     feature.name,
     jsonEncode({'base': base.trim(), 'model': model.trim(), 'key': key.trim()}),
   );
+  // 同步记录到对应服务商槽位，方便其他功能直接复用该厂家的 API Key。
+  final provider = ModelProvider.fromBase(base);
+  if (provider != null) {
+    await writeProviderConfig(
+      provider,
+      key,
+      customBase: provider == ModelProvider.custom ? base : null,
+    );
+  }
 }
 
 /// 将用户选中的消息压缩为可预览的模型上下文，无账号或私有媒体地址。
@@ -196,10 +276,14 @@ class ModelService {
             : (data is Map ? data['data'] : null);
         if (entries is! List) throw const FormatException('厂家未返回可识别的模型目录。');
         for (final entry in entries) {
-          final id = entry is Map ? entry[bailian ? 'model' : 'id'] : null;
-          if (id is! String || id.trim().isEmpty) {
+          final rawId = entry is Map ? entry[bailian ? 'model' : 'id'] : null;
+          if (rawId is! String || rawId.trim().isEmpty) {
             throw const FormatException('厂家目录中的模型缺少 ID。');
           }
+          // Google OpenAI 兼容目录可能返回 models/gemini-...，规范化前缀以便直接用于对话请求。
+          final id = provider == ModelProvider.google
+              ? rawId.trim().replaceFirst(RegExp(r'^models/'), '')
+              : rawId.trim();
           if (entry is Map &&
               (batch
                   ? provider == ModelProvider.openai && supportsBatchModel(id)
@@ -489,6 +573,14 @@ class ModelService {
         'enum': ['speaker', 'other'],
       },
       'clear': {'type': 'boolean'},
+      'kind': {'type': 'string', 'enum': memoryKinds},
+      'meaning': {'type': 'string'},
+      'episode': {'type': 'string', 'enum': episodeRelations},
+      'continuesSource': {
+        'type': 'string',
+        'enum': ['', for (final item in payload) item['source']],
+      },
+      'startedOn': {'type': 'string'},
     };
     final schema = <String, dynamic>{
       'type': 'object',
@@ -510,8 +602,15 @@ class ModelService {
       '从所选消息提取明确的生日、喜好、意愿、承诺及生活细节。第一人称“我”指该条消息的发言人。'
       'source 必须是输入中的编号，topic 必须逐字取自给定分类。subject 用 speaker 表示发言人本人，other 表示他人。'
       '发言人明确讲自己的事实时 clear 填布尔 true；其他人、推测或归属不明填 false。不要把分享标题当作个人表态。'
-      '保留否定和时间精度。返回 {"facts":[{"source":"m1","topic":"喜好与忌口","slot":"饮品口味","summary":"喜欢清茶","subject":"speaker","clear":true}]}。'
-      '示例仅表示格式，只填写真实输入支持的内容。',
+      '每条事实单独提取。累、困、饿等一般身体感受跳过。若同时说了发烧，只提取发烧，不推断病名。'
+      'kind 区分 fact 普通事实、feeling 一般感受、period 经期、illness 疾病、symptom 明确症状。后三类归生活细节。'
+      'slot 用稳定具体的事项名（如“香菜”“经期”“感冒”“发烧”），不要用宽泛的“饮食”或“身体状态”。'
+      'meaning 用简短统一的中文表达同一事实，保留否定、程度、条件、生日及约定日期。'
+      '例如“我不吃香菜”和“香菜我也不吃”均为 slot=香菜、meaning=不吃香菜。summary 是可直接展示的摘要，勿添加发言日期。'
+      '健康事件明确开始时 episode=new，明确又发生了不同的一次时 separate，明确是同一次延续时 continuing，其他一律 unspecified。'
+      '若续述明确回指本批中某条原话的同一次事件，continuesSource 填那条原话的编号。其他情况留空。'
+      'startedOn 仅在原话明确说明开始日期时填 YYYY-MM-DD，可按发言日期解析“昨天开始”等明确表述。'
+      '不从发言日猜测起病日、经期或周期。普通事实也填 unspecified 和空日期。只填写真实输入支持的内容。',
       {'topics': labels, 'messages': payload},
       responseSchema: schema,
     );
@@ -549,7 +648,13 @@ class ModelService {
               p['slot'] is! String ||
               str(p['slot']).trim().isEmpty ||
               p['summary'] is! String ||
-              str(p['summary']).trim().isEmpty,
+              str(p['summary']).trim().isEmpty ||
+              (p.containsKey('continuesSource') &&
+                  p['continuesSource'] != '' &&
+                  (p['episode'] != 'continuing' ||
+                      p['source'] == p['continuesSource'] ||
+                      !evidence.containsKey(p['continuesSource']))) ||
+              !validMemoryMetadata(p),
         )) {
       throw const FormatException('模型返回的事实字段或来源编号异常，本批原话已保留。');
     }
@@ -558,6 +663,7 @@ class ModelService {
         if (p is Doc && evidence.containsKey(p['source']))
           {
             ...p, 'source': evidence[p['source']]!['id'],
+            'continuesSource': evidence[p['continuesSource']]?['id'],
             // 本地取回原句，不让模型重抄引文时的标点或改写破坏来源关联。
             'quote':
                 p['quote'] ??

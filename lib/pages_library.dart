@@ -62,7 +62,6 @@ class _HomeState extends State<Home> {
         Center(child: txt(c, '从一个称呼、一句原话开始。', tone: muted)),
         const SizedBox(height: 35),
         primary('新建人物档案', () => guard(c, () => newPerson(j))),
-        act('从备份恢复', () => push(c, const SettingsPage())),
       ]);
     }
     final person = j.get('', 'person', who)!;
@@ -176,7 +175,9 @@ class _NotebookState extends State<Notebook> {
     final shared = f['topic'] == topics.last,
         linked =
             j.get(widget.who, 'message', str(m['reply']))?['share'] == true;
-    final caption = query.trim().isNotEmpty || shared
+    final caption = f['startedOn'] != null
+        ? "开始于 ${f['startedOn']}"
+        : query.trim().isNotEmpty || shared
         ? "${f['speaker']} · ${m['platform']}"
         : linked
         ? "“${m['text']}”\n${m['platform']} · 关联了一个分享"
@@ -200,30 +201,38 @@ class _NotebookState extends State<Notebook> {
   Widget build(BuildContext c) {
     final j = Shelf.of(c),
         who = widget.who,
-        all = j.rows(who, 'memory'),
-        allMsgs = j.rows(who, 'message');
+        all = j.rows(who, 'memory');
     final pending = all.where((f) => f['status'] == 'pending').toList();
     final facts = all.reversed
         .where((f) => f['speaker'] == speaker && f['status'] == 'saved')
         .toList();
     final q = query.trim().toLowerCase();
     bool hit(Object? s) => str(s).toLowerCase().contains(q);
-    final matched = facts
-        .where(
-          (f) =>
-              hit(f['summary']) ||
-              hit(f['slot']) ||
-              (f['sources'] as List).any(
-                (id) => hit(j.get(who, 'message', id)?['text']),
-              ),
-        )
-        .toList();
-    final raw = allMsgs
-        .where(
-          (m) => m['speaker'] == speaker && (hit(m['text']) || hit(m['title'])),
-        )
-        .toList();
+    final matched = q.isEmpty
+        ? facts
+        : facts
+              .where(
+                (f) =>
+                    hit(f['summary']) ||
+                    hit(f['slot']) ||
+                    (f['sources'] as List).any(
+                      (id) => hit(j.get(who, 'message', id)?['text']),
+                    ),
+              )
+              .toList();
+    // 仅在输入搜索关键词时扫描全量原话，避免 4000+ 条消息在常态重绘时无谓遍历。
+    final raw = q.isEmpty
+        ? const <Doc>[]
+        : j
+              .rows(who, 'message')
+              .where(
+                (m) =>
+                    m['speaker'] == speaker &&
+                    (hit(m['text']) || hit(m['title'])),
+              )
+              .toList();
     return ListView(
+      keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
       padding: const EdgeInsets.fromLTRB(20, 13, 20, 30),
       children: [
         txt(c, demo ? '演示手帐' : '私人手帐', size: 32, weight: FontWeight.bold),
@@ -254,7 +263,7 @@ class _NotebookState extends State<Notebook> {
             c,
             '${pending.length} 条待确认',
             '查看有歧义或前后不同的说法',
-            tap: () => push(c, FactList(who, '待确认', speaker)),
+            tap: () => push(c, PendingFacts(who)),
           ),
         if (q.isNotEmpty) ...[
           heading(c, '记忆 · ${matched.length}'),
@@ -284,10 +293,12 @@ class _NotebookState extends State<Notebook> {
             txt(c, '可以从聊天截图记下原话，也可以整理已保存的对话。', tone: muted),
             const SizedBox(height: 15),
             primary(
-              allMsgs.isEmpty ? '记一条原话' : '从原话整理',
+              j.rows(who, 'message').isEmpty ? '记一条原话' : '从原话整理',
               () => push(
                 c,
-                allMsgs.isEmpty ? CapturePage(who) : OrganizePage(who),
+                j.rows(who, 'message').isEmpty
+                    ? CapturePage(who)
+                    : OrganizePage(who),
               ),
             ),
           ],
@@ -341,23 +352,22 @@ Widget messageRow(BuildContext c, String who, Doc m) => line(
   tap: () => push(c, QuotePage(who, m['id'])),
 );
 
-/// 显示整个分类或仅显示仍需要确认的记录。
+/// 显示当前说话人在一个分类中已经采用的记忆。
 class FactList extends StatelessWidget {
   const FactList(this.who, this.topic, this.speaker, {super.key});
   final String who, topic, speaker;
 
-  /// 处理一条待确认后列表立即更新。
+  /// 展示每次健康事件明确的起始日期，便于区分多次记录。
   @override
   Widget build(BuildContext c) {
     final items = Shelf.of(c)
         .rows(who, 'memory')
         .reversed
         .where(
-          (f) => topic == '待确认'
-              ? f['status'] == 'pending'
-              : f['status'] == 'saved' &&
-                    f['topic'] == topic &&
-                    f['speaker'] == speaker,
+          (f) =>
+              f['status'] == 'saved' &&
+              f['topic'] == topic &&
+              f['speaker'] == speaker,
         );
     return sheet(c, topic, [
       if (items.isEmpty) txt(c, '这里已整理完。', tone: muted),
@@ -365,10 +375,173 @@ class FactList extends StatelessWidget {
         line(
           c,
           f['summary'],
-          "${f['speaker']} · ${f['slot']}",
+          _factCaption(f),
           tap: () => push(c, FactPage(who, f['id'])),
         ),
     ]);
+  }
+}
+
+/// 有起始日时，与事项一并显示；原话的发言日仍在详情的依据中查看。
+String _factCaption(Doc f) => [
+  f['speaker'],
+  f['slot'],
+  if (f['startedOn'] != null) '开始于 ${f['startedOn']}',
+].join(' · ');
+
+/// 待确认按当前人物的手帐分类展示，支持跨组选择。
+class PendingFacts extends StatefulWidget {
+  const PendingFacts(this.who, {super.key});
+  final String who;
+
+  /// 选择只属于本次打开的待确认页。
+  @override
+  State<PendingFacts> createState() => _PendingFactsState();
+}
+
+class _PendingFactsState extends State<PendingFacts> {
+  bool selecting = false;
+  final selected = <String>{};
+
+  /// 部分选中时补齐本组，整组已选时仅取消本组。
+  void toggleGroup(List<Doc> group) => setState(() {
+    final ids = group.map((f) => str(f['id']));
+    if (ids.every(selected.contains)) {
+      selected.removeAll(ids);
+    } else {
+      selected.addAll(ids);
+    }
+  });
+
+  /// 先指出互斥选择，再确认本次操作和数量。失败或取消都保留勾选。
+  Future<void> apply(Journal j, List<Doc> items, String status) async {
+    final label = status == 'saved' ? '批量采用' : '批量忽略';
+    final conflict = status == 'saved' ? j.reviewConflict(items) : null;
+    if (conflict != null) {
+      await notice(context, '同一事项有多个说法', conflict);
+      return;
+    }
+    if (!await confirm(
+          context,
+          '$label ${items.length} 条记忆？',
+          status == 'saved' ? '采用的记忆将显示在对应手帐分类中。' : '原话保留，以后整理时会保留你的决定。',
+          yes: label,
+        ) ||
+        !mounted) {
+      return;
+    }
+    await j.reviewPending(widget.who, items.map((f) => str(f['id'])), status);
+    if (mounted) {
+      setState(() {
+        selected.clear();
+        selecting = false;
+      });
+    }
+  }
+
+  /// 分类标题及数量来自同一份待确认数据，长列表按需创建，操作栏始终可见。
+  @override
+  Widget build(BuildContext c) {
+    final j = Shelf.of(c);
+    final groups = <String, List<Doc>>{};
+    for (final f
+        in j
+            .rows(widget.who, 'memory')
+            .reversed
+            .where((f) => f['status'] == 'pending')) {
+      (groups[str(f['topic'])] ??= []).add(f);
+    }
+    final checked = groups.values
+        .expand((g) => g)
+        .where((f) => selected.contains(f['id']))
+        .toList();
+    return CupertinoPageScaffold(
+      backgroundColor: col(c, paper),
+      navigationBar: CupertinoNavigationBar(
+        middle: const Text('待确认'),
+        trailing: groups.isEmpty
+            ? null
+            : act(
+                selecting ? '取消' : '选择',
+                () => setState(() {
+                  selecting = !selecting;
+                  selected.clear();
+                }),
+              ),
+      ),
+      child: SafeArea(
+        child: Column(
+          children: [
+            Expanded(
+              child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 20),
+                child: CustomScrollView(
+                  slivers: [
+                    if (groups.isEmpty)
+                      SliverToBoxAdapter(child: heading(c, '这里已整理完。')),
+                    for (final topic in topics)
+                      if (groups[topic] case final group?) ...[
+                        SliverToBoxAdapter(
+                          child: heading(
+                            c,
+                            '$topic · ${group.length} 条',
+                            onTap: selecting ? () => toggleGroup(group) : null,
+                            trailing:
+                                group.every((f) => selected.contains(f['id']))
+                                ? '取消全选'
+                                : '全选',
+                          ),
+                        ),
+                        SliverList.builder(
+                          itemCount: group.length,
+                          itemBuilder: (c, i) {
+                            final f = group[i],
+                                id = str(f['id']),
+                                on = selected.contains(id);
+                            return Semantics(
+                              selected: selecting ? on : null,
+                              child: line(
+                                c,
+                                f['summary'],
+                                _factCaption(f),
+                                leading: selecting
+                                    ? Icon(
+                                        on
+                                            ? CupertinoIcons
+                                                  .check_mark_circled_solid
+                                            : CupertinoIcons.circle,
+                                      )
+                                    : null,
+                                tap: selecting
+                                    ? () => toggleGroup([f])
+                                    : () => push(c, FactPage(widget.who, id)),
+                              ),
+                            );
+                          },
+                        ),
+                      ],
+                  ],
+                ),
+              ),
+            ),
+            if (selecting && groups.isNotEmpty)
+              Row(
+                mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                children: [
+                  txt(c, '已选 ${checked.length} 条', size: 14),
+                  for (final status in ['ignored', 'saved'])
+                    act(
+                      status == 'saved' ? '批量采用' : '批量忽略',
+                      checked.isEmpty
+                          ? null
+                          : () => guard(c, () => apply(j, checked, status)),
+                    ),
+                ],
+              ),
+          ],
+        ),
+      ),
+    );
   }
 }
 
@@ -388,15 +561,14 @@ class FactPage extends StatelessWidget {
         .where(
           (o) =>
               o['id'] != id &&
-              o['topic'] == f['topic'] &&
-              o['slot'] == f['slot'] &&
-              o['speaker'] == f['speaker'] &&
+              sameMemoryMatter(o, f) &&
               o['status'] != 'ignored',
         );
     return sheet(c, '记忆详情', [
       txt(c, "${f['speaker']}说过 · ${f['topic']}", tone: rust, size: 14),
       const SizedBox(height: 14),
       txt(c, f['summary'], size: 26, weight: FontWeight.bold),
+      if (f['startedOn'] != null) txt(c, "开始于 ${f['startedOn']}", tone: muted),
       heading(c, '原话依据'),
       for (final sid in f['sources'])
         if (j.get(who, 'message', sid) case final m?)
@@ -413,19 +585,29 @@ class FactPage extends StatelessWidget {
           line(
             c,
             o['summary'],
-            o['status'] == 'past' ? '以前的说法' : '查看原话',
+            o['status'] == 'past' ? '以前的说法' : _factCaption(o),
             tap: () => push(c, FactPage(who, o['id'])),
           ),
       ],
       const SizedBox(height: 20),
       if (f['status'] == 'pending')
         primary(
-          '确认并采用这条',
+          isHealthMemory(f) ? '作为一次独立记录采用' : '确认并采用这条',
           () => guard(c, () async {
             await j.review(who, f, 'saved', f['summary']);
             if (c.mounted) Navigator.pop(c);
           }),
         ),
+      if (f['status'] == 'pending' && isHealthMemory(f))
+        for (final target in others.where((o) => o['status'] == 'saved'))
+          act(
+            '归入：${target['summary']}（${target['startedOn'] ?? dateLabel(j.get(who, 'message', target['sources'].first)?['time'])}）',
+            () => guard(c, () async {
+              if (!await confirm(c, '归入同一次记录？', '保留这次事件的开始日期和最新原话。')) return;
+              await j.mergePendingEvent(who, f, target);
+              if (c.mounted) Navigator.pop(c);
+            }),
+          ),
       act('纠正摘要', () => push(c, EditFact(who, f))),
       if (f['status'] != 'ignored')
         act(
@@ -480,15 +662,8 @@ class _EditFactState extends State<EditFact> {
   }
 }
 
-/// 原话按真实时间排序，同时间保持稳定顺序。
-List<Doc> ordered(Journal j, String who) {
-  final messages = j.rows(who, 'message').indexed.toList();
-  messages.sort((a, b) {
-    final byTime = str(a.$2['time']).compareTo(str(b.$2['time']));
-    return byTime == 0 ? a.$1.compareTo(b.$1) : byTime;
-  });
-  return [for (final (_, message) in messages) message];
-}
+/// 原话按真实时间排序，同时间保持稳定顺序，复用 Journal 内部缓存。
+List<Doc> ordered(Journal j, String who) => j.orderedMessages(who);
 
 /// 原话列表支持分享筛选、搜索与批量整理。
 class Sources extends StatefulWidget {
@@ -553,6 +728,8 @@ class _SourcesState extends State<Sources> {
           child: msgs.isEmpty
               ? Center(child: txt(c, '还没有匹配的原话。', tone: muted))
               : ListView.builder(
+                  keyboardDismissBehavior:
+                      ScrollViewKeyboardDismissBehavior.onDrag,
                   padding: const EdgeInsets.symmetric(horizontal: 20),
                   itemCount: msgs.length,
                   itemBuilder: (c, i) => messageRow(c, who, msgs[i]),

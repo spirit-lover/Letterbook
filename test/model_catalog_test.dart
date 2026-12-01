@@ -188,4 +188,38 @@ void main() {
       }
     }
   });
+  test('Google（Gemini）规范化 models/ 前缀并只保留通用多模态对话型号', () async {
+    final rows = [
+      {'id': 'models/gemini-2.5-flash'},
+      {'id': 'models/gemini-2.5-pro'},
+      {'id': 'gemini-3-flash-preview'},
+      {'id': 'models/gemini-embedding-001'},
+      {'id': 'models/imagen-3.0-generate-002'},
+      {'id': 'models/veo-2.0-generate-001'},
+      {'id': 'models/gemini-2.5-flash-tts'},
+      {'id': 'models/aqa'},
+      {
+        'id': 'models/gemini-2.5-text-only',
+        'input_modalities': ['text'],
+        'output_modalities': ['text'],
+      },
+    ];
+    final service = ModelService(
+      {'base': ModelProvider.google.base, 'key': 'gm-key'},
+      client: MockClient((r) async {
+        expect(r.method, 'GET');
+        expect(
+          r.url.toString(),
+          'https://generativelanguage.googleapis.com/v1beta/openai/models',
+        );
+        expect(r.headers['Authorization'], 'Bearer gm-key');
+        return http.Response(jsonEncode({'data': rows}), 200);
+      }),
+    );
+    expect(await service.availableModels(), [
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+      'gemini-3-flash-preview',
+    ]);
+  });
 }

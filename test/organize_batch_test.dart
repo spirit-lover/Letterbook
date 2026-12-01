@@ -32,6 +32,14 @@ Doc receipt(int index) => {
                     'summary': '喜欢乌龙茶 $index',
                     'subject': 'speaker',
                     'clear': true,
+                    // 同次回收同时覆盖在途旧结果和新协议结果。
+                    if (index == 1) ...{
+                      'kind': 'fact',
+                      'meaning': '喜欢乌龙茶 1',
+                      'episode': 'unspecified',
+                      'startedOn': '',
+                      'continuesSource': '',
+                    },
                   },
               ],
             }),
@@ -195,7 +203,6 @@ void main() {
       messages[0]['id'],
       messages[10]['id'],
     ]);
-    expect(journal.backup(), isNot(contains('input-1')));
     await runner().retry(job);
     await runner().advance();
     job = journal.organizeTask!;

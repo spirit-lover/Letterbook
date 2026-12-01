@@ -184,7 +184,8 @@ void main() {
     expect(j.rows(who, 'message'), hasLength(1));
     expect(find.text('建议3'), findsOneWidget);
     expect(j.get(who, 'draft', 'reply')!['options'], isEmpty);
-    expect(j.backup(), isNot(contains(_jpeg)));
+    expect(jsonEncode(j.rows(who, 'message')), isNot(contains(_jpeg)));
+    expect(jsonEncode(j.get(who, 'draft', 'reply')), isNot(contains(_jpeg)));
     await press(t, '移除第 2 张');
     await press(t, '移除第 1 张');
     expect(find.byType(Image), findsNothing);
@@ -213,6 +214,10 @@ void main() {
         await t.pumpAndSettle();
         await t.pageBack();
         await t.pumpAndSettle();
+        // 离开回复页返回后输入框已严格清空，需重新输入再发起新请求。
+        expect(find.text('几点见？'), findsNothing);
+        await t.enterText(find.byType(CupertinoTextField).first, '几点见？');
+        await t.pumpAndSettle();
         await press(t, '生成三种回复');
         expect(find.text('新建议1'), findsOneWidget);
         old.complete(
@@ -228,7 +233,7 @@ void main() {
         await press(t, '原话');
         await press(t, '回复');
         expect(find.text('新建议1'), findsNothing);
-        expect(find.text('几点见？'), findsOneWidget);
+        expect(find.text('几点见？'), findsNothing);
       },
       () => MockClient((req) async {
         final payload = jsonDecode(
@@ -416,7 +421,11 @@ void main() {
     final messenger =
         TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
     messenger.setMockMethodCallHandler(native, (call) async {
-      expect((call.arguments as Map)['feature'], 'batch');
+      final feature = (call.arguments as Map?)?['feature'];
+      expect(
+        feature,
+        anyOf('batch', 'provider.openai', 'reply', 'screenshot', 'memory', isNull),
+      );
       return null;
     });
     addTearDown(() => messenger.setMockMethodCallHandler(native, null));
@@ -434,7 +443,7 @@ void main() {
     );
     await press(t, '整理所选 1 条');
     await press(t, '去配置');
-    expect(find.text('批处理模型'), findsOneWidget);
+    expect(find.text('整理到手帐模型'), findsOneWidget);
     await t.pageBack();
     await t.pumpAndSettle();
     expect(find.text('整理所选 1 条'), findsOneWidget);

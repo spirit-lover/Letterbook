@@ -6,6 +6,7 @@ import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import 'domain.dart';
 import 'journal.dart';
+import 'memory_rules.dart';
 import 'organize_task.dart';
 import 'services.dart';
 part 'chat_history.dart';
