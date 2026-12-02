@@ -122,10 +122,11 @@ void main() {
     expect(active['sources'], containsAll([m1['id'], m2['id']]));
   });
 
-  test('v1 旧库首次打开平滑迁移至 v3 活文档板块，并保持 SQLite 异常事务回滚', () async {
+  test('旧库首次打开平滑迁移至 v4 活文档板块，并自动清退误归入她简介的男方自述脏数据', () async {
     final a = msg('我不吃香菜', '2026-11-01'), b = msg('香菜我也不吃', '2026-11-03');
     final tired = msg('好困', '2026-11-04');
-    await j.importMessages(who, [a, b, tired]);
+    final wrongSelf = msg('我是江苏人，178cm', '2026-11-05', speaker: me);
+    await j.importMessages(who, [a, b, tired, wrongSelf]);
 
     Change old(
       String id,
@@ -148,6 +149,20 @@ void main() {
       old('a', a, '我不吃香菜'),
       old('b', b, '香菜我也不吃', status: 'pending'),
       old('t', tired, '2026年11月04日，好困', life: true, status: 'pending'),
+      change(who, 'memory', {
+        'id': 'wrong_me_profile',
+        'speaker': me,
+        'section': ProfileSection.profile.name,
+        'topic': topics[4],
+        'slot': '老家与身高',
+        'item': '老家与身高',
+        'meaning': '江苏人，178cm',
+        'summary': '江苏人，178cm',
+        'kind': 'fact',
+        'sources': [wrongSelf['id']],
+        'status': 'saved',
+        'locked': false,
+      }),
     ]);
 
     sqfliteFfiInit();
@@ -184,6 +199,7 @@ void main() {
     });
     expect(disk.get(who, 'memory', 'b'), isNull);
     expect(disk.get(who, 'memory', 't'), isNull);
+    expect(disk.get(who, 'memory', 'wrong_me_profile'), isNull);
     expect(disk.get(who, 'memory', 'a')!['section'], ProfileSection.dislikes.name);
     expect(disk.get(who, 'memory', 'a')!['sources'], [b['id']]);
   });

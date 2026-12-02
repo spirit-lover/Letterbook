@@ -256,7 +256,10 @@ List<Doc> modelExcerpts(List<Doc> selected) {
 
 /// 组装当前人物的核心画像摘要，供「回复助手」自动挂载以避开雷点、贴合喜好与相处原则。
 Doc buildProfileDigest(Doc? person, Iterable<Doc> allMemories) {
-  final saved = allMemories.where((f) => f['status'] == 'saved').toList();
+  // 仅挂载符合主体归属规范的档案条目，防止误入库的男方自述干扰回复助手判断。
+  final saved = allMemories
+      .where((f) => f['status'] == 'saved' && isHerValidMemory(f))
+      .toList();
   List<String> formatItems(ProfileSection s, {bool onlyUndone = false}) {
     final list = <String>[];
     for (final f in saved.where((m) => sectionOf(m) == s)) {
@@ -680,10 +683,7 @@ class ModelService {
       'section': {'type': 'string', 'enum': sectionEnums},
       'slot': {'type': 'string'},
       'summary': {'type': 'string'},
-      'subject': {
-        'type': 'string',
-        'enum': ['speaker', 'other'],
-      },
+      'about': {'type': 'string', 'enum': memoryTargets},
       'clear': {'type': 'boolean'},
       'kind': {'type': 'string', 'enum': memoryKinds},
       'meaning': {'type': 'string'},
@@ -712,24 +712,28 @@ class ModelService {
       'additionalProperties': false,
     };
     return _chatBody(
-      '你是恋爱人物档案整理师，负责从这幕真实聊天（speaker 为“她”或“我”）中提炼值得长期记录到《女朋友档案》的信息，输出 {"facts":[...]}。\n'
+      '你是恋爱人物档案整理师，负责从这幕真实聊天（每条消息有 speaker：“她”代表女朋友，“我”代表本人）中提炼值得长期记录到《女朋友档案》的信息，输出 {"facts":[...]}。\n'
+      '【主体归属铁律（最高优先级）】：\n'
+      '1. 这份档案的主角唯一是“她”（女朋友）！绝不是“我”的个人档案。\n'
+      '2. 当 speaker=="我" 讲述“我”自己的个人情况（如我的姓名、年龄、老家、学校专业、工作、身高体重、我的饮食喜恶、我的家人朋友、我生病难受）时，属于男方自述（about="me"），严禁提取，直接跳过不输出！同理，她聊起“我”的个人背景或无关外人八卦（about="other"）也一律跳过不提取。\n'
+      '3. profile / likes / dislikes / taboos / circle / health 六大板块 100% 专属于“她”（about 只能填 "her"；其中她的闺蜜、家人、宠物属于她的社交圈，在 circle 中也填 about="her"）：若由 speaker=="她" 亲口明确说出，填 about="her", clear=true；若由 speaker=="我" 在对话里复述或备忘“她”的属性（如“记一下你穿37码鞋”），填 about="her", clear=false 交由人工确认。\n'
+      '4. speaker=="我" 的发言仅在涉及“我”对她的承诺与需改进的沟通习惯（todos）、哄她流程与吵架共识（guide）、两人的纪念日约定（dates）、想一起去实现的心愿（wishes）时才可提取，此时 about 填 "us"。\n'
       '【板块定义 section】：\n'
       '- profile（个人简介）：她的姓名、昵称、电话、住址、社交账号、性格、星座/MBTI、出生年月与属相、老家、身高体重、穿戴尺码（鞋码/戒圈/衣码）、手机型号、公司与职业、大学专业、会的技能、锁屏密码等客观背景。\n'
       '- likes（喜好）：她喜欢的花、食物、口味（如酸辣）、奶茶、星巴克、火锅蘸料、巧克力、颜色、游戏、明星、IP盲盒谷子等。\n'
       '- dislikes（不喜欢）：她不吃的食物（如香菜/鱼/姜/羊肉/苦瓜）、讨厌的气味（如艾草/腥味）、乳糖不耐受/过敏、反感的事物。\n'
-      '- taboos（雷点）：绝对不能碰的红线、忌讳词、忌讳动作及背后原因（如家暴动作、骗人、说渣女/炮友等敏感词）。\n'
+      '- taboos（雷点）：她绝对不能碰的红线、忌讳词、忌讳动作及背后原因（如家暴动作、骗人、说渣女/炮友等敏感词）。\n'
       '- todos（需要改进的点）：相处中“我”需要改进的沟通毛病（如发文字句末别加emoji、少胡思乱想、别拿开玩笑当借口、说话先思考）或“我”答应欠她的承诺（如正式表白、买对戒）。\n'
       '- guide（相处原则与哄人指南）：哄她的有效流程、吵架情绪处理原则（如先解决情绪再解决问题、等情绪稳定再复盘）。\n'
-      '- dates（重要日子与纪念日）：生日、纪念日及明确约定日期。\n'
-      '- wishes（心愿单与想一起做的事）：她提过想去的地方（如露营/旅行）、想吃的餐厅、想要的礼物。\n'
+      '- dates（重要日子与纪念日）：她的生日、两人在一起纪念日及明确约定日期。\n'
+      '- wishes（心愿单与想一起做的事）：她提过想去的地方（如露营/旅行）、想吃的餐厅、想要的礼物或共同计划。\n'
       '- circle（重要的人与社交圈）：她的闺蜜、发小、家人、同事、宠物及人物备注。\n'
-      '- health（健康与经期记录）：经期、感冒、发烧、痛经、头痛等明确症状或疾病（kind 填 period/illness/symptom；累、困、饿等一般日常感受跳过不提取）。\n'
+      '- health（健康与经期记录）：她的经期、感冒、发烧、痛经、头痛等明确症状或疾病（kind 填 period/illness/symptom；累、困、饿等一般日常感受跳过不提取）。\n'
       '【字段规范】：\n'
       '1. slot 用简短稳定的左栏维度名（如“花”“食物”“火锅”“家暴”“闺蜜好友”“经期”），不要写笼统的“生活细节”；同一维度多项喜好用 mergeMode="append" 方便追加聚合，若推翻旧说法填 "replace"，常规填 "auto"。\n'
       '2. summary 写像手写笔记一样自然精炼的结论，不加发言日期前缀。meaning 写统一简短语义（如“不吃香菜”）。\n'
-      '3. 关于“她”的画像主要依据“她”自己的明确发言（subject="speaker", clear=true）；若“我”复述她的事或语气像玩笑猜测则 clear=false 交由人工确认；但 todos（我的改进项与承诺）和 guide（哄人总结）允许来自双方明确共识且 clear=true。\n'
-      '4. 不要把分享卡片标题当成个人表态；日常寒暄废话返回 {"facts":[]}。\n'
-      '5. 健康事件明确新开始填 episode="new"，不同一次填 "separate"，同一次延续填 "continuing"（若回指本批某条消息则在 continuesSource 填该编号，否则留空 ""），其他一律填 "unspecified"；startedOn 仅在原话明确指出开始日时填 YYYY-MM-DD，否则填 ""。',
+      '3. 不要把分享卡片标题当成个人表态；没有符合上述归属规则的信息时返回 {"facts":[]}。\n'
+      '4. 健康事件明确新开始填 episode="new"，不同一次填 "separate"，同一次延续填 "continuing"（若回指本批某条消息则在 continuesSource 填该编号，否则留空 ""），其他一律填 "unspecified"；startedOn 仅在原话明确指出开始日时填 YYYY-MM-DD，否则填 ""。',
       {
         'sections': sectionEnums,
         if (existingDigest.isNotEmpty) 'existingSlots': existingDigest,
@@ -804,6 +808,11 @@ class ModelService {
         continue;
       }
       p['clear'] = p['clear'] == true;
+      if (memoryTargets.contains(p['about'])) {
+        p['about'] = str(p['about']);
+      } else {
+        p.remove('about');
+      }
       p['subject'] = p['subject'] == 'other' ? 'other' : 'speaker';
       p['kind'] = memoryKinds.contains(p['kind']) ? p['kind'] : 'fact';
       p['meaning'] = str(p['meaning']).trim().isEmpty

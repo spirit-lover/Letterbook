@@ -533,9 +533,13 @@ class Journal extends ChangeNotifier {
         final fields = memoryFields(p, m);
         if (fields['kind'] == 'feeling') continue;
         final sec = sectionOf(fields);
+        final ownership = resolveMemoryOwnership(sec, p, m);
+        // 硬门禁：拦截男方自述个人背景/喜恶及无关外人信息，防止混入她的专属档案板块。
+        if (ownership == null) continue;
         final candidate = <String, dynamic>{
           ...fields,
-          'speaker': p['forSelf'] == true ? me : m['speaker'],
+          'speaker': ownership.speaker,
+          'about': ownership.about,
           'section': sec.name,
           'topic': isHealthMemory(fields)
               ? topics[4]
@@ -544,7 +548,7 @@ class Journal extends ChangeNotifier {
                     : legacyTopicForSection(sec)),
           'slot': slot,
           'sources': [m['id']],
-          'direct': p['clear'] == true && p['subject'] == 'speaker',
+          'direct': ownership.direct,
           'locked': false,
         };
 

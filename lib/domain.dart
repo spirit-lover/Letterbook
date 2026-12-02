@@ -132,6 +132,31 @@ const primaryDocumentSections = [
   ProfileSection.guide,
 ];
 
+/// 严格限定只记录「她」本人事实的专属画像板块，绝不收录「我」自身的背景、喜恶、社交圈或生病症状。
+const herExclusiveSections = {
+  ProfileSection.profile,
+  ProfileSection.likes,
+  ProfileSection.dislikes,
+  ProfileSection.taboos,
+  ProfileSection.circle,
+  ProfileSection.health,
+};
+
+/// 记忆事实指向的真实主体枚举：`her` 为她本人，`us` 为双方相处与自我改进，`me` 为男方自身，`other` 为无关外人。
+const memoryTargets = ['her', 'us', 'me', 'other'];
+
+/// 校验记忆条目是否符合人物档案的主体归属边界，兜底过滤误归入她专属板块的「我」自述信息。
+bool isHerValidMemory(Doc memory) {
+  final sec = sectionOf(memory);
+  if (!herExclusiveSections.contains(sec)) return true;
+  if (memory['manual'] == true) return true;
+  final about = str(memory['about']);
+  if (about == 'me' || about == 'other') return false;
+  if (about == 'her') return true;
+  // 兼容未携带 about 字段的历史记录：在她的专属板块中，speaker 为「我」代表男方自述被误提，必须排除。
+  return memory['speaker'] != me;
+}
+
 /// 将旧版 6 分类及正负向语义无损映射到新版活文档板块，保障旧库与旧测试兼容。
 ProfileSection resolveSection({
   Object? section,
@@ -314,7 +339,10 @@ String _mdCell(Object? value) =>
 
 /// 将人物档案渲染为对齐《女朋友.md》结构的完整 Markdown 文档。
 String renderProfileMarkdown(Doc person, Iterable<Doc> allMemories) {
-  final saved = allMemories.where((f) => f['status'] == 'saved').toList();
+  // 导出与展示统一走主体归属过滤，防止任何遗留的男方自述污染她的个人简介与喜恶表格。
+  final saved = allMemories
+      .where((f) => f['status'] == 'saved' && isHerValidMemory(f))
+      .toList();
   final bySection = <ProfileSection, List<Doc>>{};
   for (final f in saved) {
     (bySection[sectionOf(f)] ??= []).add(f);

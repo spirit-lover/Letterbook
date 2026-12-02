@@ -371,7 +371,8 @@ class _NotebookState extends State<Notebook> {
     final j = Shelf.of(c);
     final who = widget.who;
     final person = j.get('', 'person', who) ?? const {};
-    final all = j.rows(who, 'memory');
+    // 展示层兜底校验主体归属，确保男方自述绝不出现在她的个人简介与专属板块中。
+    final all = j.rows(who, 'memory').where(isHerValidMemory).toList();
     final pending = all.where((f) => f['status'] == 'pending').toList();
     final saved = all.where((f) => f['status'] == 'saved').toList();
     final unorganized = j.unorganizedMessages(who);
@@ -975,7 +976,7 @@ class _PendingFactsState extends State<PendingFacts> {
     final allPending = j
         .rows(widget.who, 'memory')
         .reversed
-        .where((f) => f['status'] == 'pending')
+        .where((f) => f['status'] == 'pending' && isHerValidMemory(f))
         .toList();
 
     final presentSections = <ProfileSection>{

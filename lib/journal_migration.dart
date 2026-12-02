@@ -1,8 +1,8 @@
 part of 'journal.dart';
 
-const _upgradeMarker = 'memoryRulesV3';
+const _upgradeMarker = 'memoryRulesV4';
 
-/// 打开旧版 v1 / v2 数据库时，在本机将旧 6 分类记忆无损升级并映射至新版活文档板块。
+/// 打开旧版 v1 / v2 / v3 数据库时，升级活文档板块结构并自动清退误归入女方专属板块的男方自述记录。
 ({List<Change> writes, List<Change> removals}) _legacyUpgrade(Journal j) {
   final writes = <Change>[
     change('', 'setting', {'id': _upgradeMarker}),
@@ -31,6 +31,12 @@ const _upgradeMarker = 'memoryRulesV3';
               'done': false,
           }),
         );
+        continue;
+      }
+      // 自动清退历史版本因相对主语歧义误写入她专属板块（如个人简介、喜好、忌口）的「我」自述条目。
+      if (!isHerValidMemory(f)) {
+        redirect[str(f['id'])] = null;
+        removals.add(change(who, 'memory', f));
         continue;
       }
       final message = j._latest(who, f);

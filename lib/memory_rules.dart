@@ -10,7 +10,7 @@ bool validStartDate(Object? value) =>
     RegExp(r'^\d{4}-\d{2}-\d{2}$').hasMatch(value) &&
     DateTime.tryParse(value)?.toIso8601String().split('T').first == value;
 
-/// 校验模型返回的提取元数据（兼容新版 section 字段与历史批次）。
+/// 校验模型返回的提取元数据（兼容新版 section/about 字段与历史批次）。
 bool validMemoryMetadata(Doc p) {
   if (!['kind', 'meaning', 'episode', 'startedOn'].any(p.containsKey)) {
     return true;
@@ -21,8 +21,11 @@ bool validMemoryMetadata(Doc p) {
       extractableSections.any((s) => s.name == p['section']);
   final validMerge =
       !p.containsKey('mergeMode') || mergeModes.contains(p['mergeMode']);
+  final validAbout =
+      !p.containsKey('about') || memoryTargets.contains(p['about']);
   return validSec &&
       validMerge &&
+      validAbout &&
       memoryKinds.contains(p['kind']) &&
       p['meaning'] is String &&
       str(p['meaning']).trim().isNotEmpty &&
@@ -30,6 +33,57 @@ bool validMemoryMetadata(Doc p) {
       start is String &&
       (isHealthMemory(p) || p['episode'] == 'unspecified' && start.isEmpty) &&
       (start.isEmpty || validStartDate(start));
+}
+
+/// 裁决单条候选记忆的主体归属与直接入档资格；属于「我」个人自述或无关路人的条目返回 `null` 直接拦截丢弃。
+({String speaker, String about, bool direct})? resolveMemoryOwnership(
+  ProfileSection sec,
+  Doc proposal,
+  Doc message,
+) {
+  final srcSpeaker = str(message['speaker']);
+  final hasExplicitAbout =
+      proposal.containsKey('about') && memoryTargets.contains(proposal['about']);
+  final rawAbout = hasExplicitAbout ? str(proposal['about']) : '';
+  final legacySubject = str(proposal['subject'] ?? 'speaker');
+
+  // 她的 6 大专属画像板块（简介/喜好/不喜欢/雷点/社交圈/健康）严禁收录关于「我」或无关外人的事实。
+  if (herExclusiveSections.contains(sec)) {
+    if (rawAbout == 'me') return null;
+    if (rawAbout == 'other') {
+      // 若她亲口聊起闺蜜/家人但模型误标为 other，仅在社交圈板块降级为待确认保留，其余一律丢弃。
+      if (srcSpeaker == her && sec == ProfileSection.circle) {
+        return (speaker: her, about: 'her', direct: false);
+      }
+      return null;
+    }
+    if (srcSpeaker == me) {
+      // 男方发言必须显式标记为谈论她（about == 'her'）才可进入待确认供核实；男方自述（含旧协议 speaker）一律拦截。
+      if (rawAbout == 'her') {
+        return (speaker: her, about: 'her', direct: false);
+      }
+      return null;
+    }
+    if (!hasExplicitAbout && legacySubject == 'other') {
+      if (sec == ProfileSection.circle) {
+        return (speaker: her, about: 'her', direct: false);
+      }
+      return null;
+    }
+    final isClearHerFact =
+        (rawAbout.isEmpty || rawAbout == 'her') &&
+        proposal['clear'] == true &&
+        legacySubject != 'other';
+    return (speaker: her, about: 'her', direct: isClearHerFact);
+  }
+
+  // 关系共创与自我改进板块（改进项/哄人指南/纪念日/心愿单）：排除无关路人及非改进类的纯男方私人信息。
+  if (rawAbout == 'other') return null;
+  if (sec != ProfileSection.todos && rawAbout == 'me') return null;
+  final targetSpeaker =
+      sec == ProfileSection.todos || proposal['forSelf'] == true ? me : her;
+  final isDirect = proposal['clear'] == true && legacySubject != 'other';
+  return (speaker: targetSpeaker, about: 'us', direct: isDirect);
 }
 
 /// 只去掉首尾空白和句末标点，保留事实中的数字、程度及否定。

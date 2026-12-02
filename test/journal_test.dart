@@ -262,6 +262,8 @@ void main() {
       final fields =
           body['response_format']['json_schema']['schema']['properties']['facts']['items']['properties'];
       expect(fields['source']['enum'], ['m1']);
+      expect(fields['about']['enum'], ['her', 'us', 'me', 'other']);
+      expect(fields.containsKey('subject'), isFalse);
       expect(fields['section']['enum'], containsAll(['profile', 'likes', 'taboos', 'todos']));
       return http.Response.bytes(
         utf8.encode(
@@ -276,7 +278,7 @@ void main() {
                         'section': 'likes',
                         'slot': '奶茶',
                         'summary': '桂花乌龙',
-                        'subject': 'speaker',
+                        'about': 'her',
                         'clear': true,
                       },
                     ],
@@ -297,6 +299,116 @@ void main() {
     final facts = await service.extract([m]);
     expect(facts.single['source'], m['id']);
     expect(facts.single['section'], 'likes');
+    expect(facts.single['about'], 'her');
+  });
+
+  test('主体归属硬门禁：我说关于我自己的背景喜恶 100% 拦截，复述她的事进待确认，我的改进承诺正常入清单', () async {
+    final j = await Journal.open(memory: true);
+    await j.addPerson('楠宝');
+    final who = j.current;
+
+    final mySelfTalk = manualMessage(
+      '微信',
+      me,
+      '我是江苏人，大学读软件工程，平时不吃香菜',
+      time: '2026-11-10T08:00:00Z',
+    );
+    final myNoteAboutHer = manualMessage(
+      '微信',
+      me,
+      '记下来啦，你穿37码的鞋',
+      time: '2026-11-10T08:05:00Z',
+    );
+    final myPromise = manualMessage(
+      '微信',
+      me,
+      '以后发文字最后不加老气emoji了，还欠你一对戒指',
+      time: '2026-11-10T08:10:00Z',
+    );
+    final herSelfTalk = manualMessage(
+      '微信',
+      her,
+      '我是安徽阜阳人，天秤座',
+      time: '2026-11-10T08:15:00Z',
+    );
+    await j.importMessages(who, [
+      mySelfTalk,
+      myNoteAboutHer,
+      myPromise,
+      herSelfTalk,
+    ]);
+
+    // 1. 即使模型误将“我”的自述提取为 profile / dislikes（无论标 about=me 还是旧版 subject=speaker），入库层均 100% 丢弃。
+    final rejected = await j.archive(who, [mySelfTalk], [
+      {
+        'source': mySelfTalk['id'],
+        'quote': mySelfTalk['text'],
+        'section': 'profile',
+        'slot': '老家与专业',
+        'summary': '江苏人，大学读软件工程',
+        'about': 'me',
+        'clear': true,
+      },
+      {
+        'source': mySelfTalk['id'],
+        'quote': mySelfTalk['text'],
+        'section': 'dislikes',
+        'slot': '食物',
+        'summary': '不吃香菜',
+        'subject': 'speaker',
+        'clear': true,
+      },
+    ]);
+    expect(rejected.saved, 0);
+    expect(rejected.pending, 0);
+    expect(j.rows(who, 'memory'), isEmpty);
+
+    // 2. “我”在对话中备忘“她”的尺码（about=her）：只允许进 pending 待核实，不直接覆盖她的档案。
+    final noteRes = await j.archive(who, [myNoteAboutHer], [
+      {
+        'source': myNoteAboutHer['id'],
+        'quote': myNoteAboutHer['text'],
+        'section': 'profile',
+        'slot': '穿戴尺码',
+        'summary': '穿37码的鞋',
+        'about': 'her',
+        'clear': true,
+      },
+    ]);
+    expect(noteRes.saved, 0);
+    expect(noteRes.pending, 1);
+
+    // 3. “我”说的自我改进项与承诺（todos）以及“她”亲口说的个人简介（profile）正常直接入档。
+    final validRes = await j.archive(who, [myPromise, herSelfTalk], [
+      {
+        'source': myPromise['id'],
+        'quote': myPromise['text'],
+        'section': 'todos',
+        'slot': '沟通习惯',
+        'summary': '发文字最后不加老气emoji，补送一对戒指',
+        'about': 'us',
+        'clear': true,
+      },
+      {
+        'source': herSelfTalk['id'],
+        'quote': herSelfTalk['text'],
+        'section': 'profile',
+        'slot': '老家与星座',
+        'summary': '安徽阜阳人，天秤座',
+        'about': 'her',
+        'clear': true,
+      },
+    ]);
+    expect(validRes.saved, 2);
+
+    final md = renderProfileMarkdown(
+      j.get('', 'person', who)!,
+      j.rows(who, 'memory'),
+    );
+    expect(md, contains('安徽阜阳人，天秤座'));
+    expect(md, contains('发文字最后不加老气emoji'));
+    expect(md, isNot(contains('江苏人')));
+    expect(md, isNot(contains('软件工程')));
   });
 
   test('4000 条大批量聊天导入、幂等去重、有序缓存与时间窗分幕在秒级内完成', () async {
