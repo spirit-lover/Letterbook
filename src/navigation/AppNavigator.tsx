@@ -17,11 +17,11 @@ import {
 } from '@react-navigation/native-stack';
 import {
   BookHeart,
-  ChevronDown,
   Download,
   Heart,
   MessageCircleHeart,
   MessageSquareQuote,
+  Pencil,
   Plus,
   Settings,
   Sparkles,
@@ -32,7 +32,7 @@ import {
   PageScroll,
   PillButton,
 } from '@/components/ui/Primitives';
-import { ActionSheetModal, PromptModal } from '@/components/ui/FeedbackModals';
+import { PromptModal } from '@/components/ui/FeedbackModals';
 import { seedDemoArchive, useJournalStore } from '@/data/journalStore';
 import {
   ContextPickerScreen,
@@ -59,9 +59,8 @@ const Stack = createNativeStackNavigator<RootStackParamList>();
 type TabIndex = 0 | 1 | 2;
 
 /**
- * 风格 C 主工作台容器：
- * 顶部呈现「小禾的专属手帐 ▾」+ 爱心星芒微徽标 + 豆沙玫瑰粉「＋ 记一条」胶囊按钮；
- * 底部呈现悬浮大圆角胶囊导航栏（手帐 / 原话 / 回复）。
+ * 风格 C 主工作台容器（唯一单人专属模式）：
+ * 仅围绕唯一一位女主角保存信息，支持修改她的称呼，不提供新增或切换其他人的入口。
  */
 function MainWorkspaceScreen() {
   const { colors, softShadow } = useAppTheme();
@@ -71,16 +70,12 @@ function MainWorkspaceScreen() {
   const revision = useJournalStore((s) => s.revision);
 
   const [activeTab, setActiveTab] = useState<TabIndex>(0);
-  const [showPersonSheet, setShowPersonSheet] = useState(false);
-  const [personPrompt, setPersonPrompt] = useState<'create' | 'rename' | null>(
-    null,
-  );
+  const [editingName, setEditingName] = useState(false);
 
-  // 显式读取 revision 以响应人物新增、删除或切换。
+  // 显式读取 revision 以响应档案初始化、改名或清空重置。
   void revision;
   if (!engine) return null;
 
-  const people = engine.getPeople();
   const currentId = engine.currentPersonId;
   const currentPerson = currentId ? engine.getPerson(currentId) : undefined;
 
@@ -107,10 +102,10 @@ function MainWorkspaceScreen() {
           </View>
 
           <EmptyStateCard
-            title="开启你的第一份专属恋爱手帐"
-            description="本机加密保存关于她的喜好、尺码、守护红线、纪念日与心愿，支持导入微信 / 抖音 / 小红书聊天记录自动分幕提炼。"
-            actionLabel="＋ 新建她的人物档案"
-            onAction={() => setPersonPrompt('create')}
+            title="开启她的专属恋爱手帐"
+            description="本机只保存关于她一个人的喜好、尺码、守护红线、纪念日与心愿，支持导入微信 / 抖音 / 小红书聊天记录自动分幕提炼。"
+            actionLabel="＋ 建立她的专属档案"
+            onAction={() => setEditingName(true)}
           />
 
           <PillButton
@@ -123,13 +118,13 @@ function MainWorkspaceScreen() {
         </PageScroll>
 
         <PromptModal
-          visible={personPrompt === 'create'}
-          title="为谁建立专属手帐？"
-          placeholder="输入她的名字或亲密昵称（如：小禾 / 楠宝）"
-          confirmLabel="建立手帐"
-          onCancel={() => setPersonPrompt(null)}
+          visible={editingName}
+          title="她的名字或昵称是？"
+          placeholder="输入你对她的称呼（如：小禾 / 楠宝）"
+          confirmLabel="开启手帐"
+          onCancel={() => setEditingName(false)}
           onSubmit={async (name) => {
-            setPersonPrompt(null);
+            setEditingName(false);
             await engine.addPerson(name);
           }}
         />
@@ -139,12 +134,12 @@ function MainWorkspaceScreen() {
 
   return (
     <AppScreen>
-      {/* 风格 C 定制顶栏：小禾的专属手帐 ▾ + 爱心星芒 + 玫瑰胶囊「+ 记一条」 + 设置 */}
+      {/* 风格 C 定制顶栏：唯一专属手帐标题（点击可修改称呼） + 玫瑰胶囊「+ 记一条」 + 设置 */}
       <View style={styles.topHeader}>
         <Pressable
           accessibilityRole="button"
-          accessibilityLabel="切换或管理人物手帐"
-          onPress={() => setShowPersonSheet(true)}
+          accessibilityLabel="修改她的称呼"
+          onPress={() => setEditingName(true)}
           style={({ pressed }) => [
             styles.personTitleBtn,
             pressed && { opacity: 0.75 },
@@ -163,7 +158,7 @@ function MainWorkspaceScreen() {
               fill={colors.accent}
               style={{ marginBottom: 8 }}
             />
-            <ChevronDown size={16} color={colors.inkSecondary} />
+            <Pencil size={14} color={colors.inkMuted} />
           </View>
         </Pressable>
 
@@ -267,49 +262,15 @@ function MainWorkspaceScreen() {
         </View>
       </View>
 
-      {/* 人物档案切换与管理菜单 */}
-      <ActionSheetModal
-        visible={showPersonSheet}
-        title="人物手帐档案"
-        options={[
-          ...people.map((p) => ({
-            key: `select:${p.id}`,
-            label: p.id === currentPerson.id ? `✓ ${p.name}` : p.name,
-          })),
-          { key: 'rename', label: '修改当前人物称呼' },
-          { key: 'create', label: '＋ 新建另一个人物档案' },
-        ]}
-        onClose={() => setShowPersonSheet(false)}
-        onSelect={async (key) => {
-          setShowPersonSheet(false);
-          if (key === 'create') {
-            setPersonPrompt('create');
-          } else if (key === 'rename') {
-            setPersonPrompt('rename');
-          } else if (key.startsWith('select:')) {
-            await engine.selectPerson(key.slice(7));
-            setActiveTab(0);
-          }
-        }}
-      />
-
       <PromptModal
-        visible={personPrompt !== null}
-        title={
-          personPrompt === 'rename' ? '修改档案称呼' : '新建人物专属手帐'
-        }
-        placeholder="输入名字或昵称（如：小禾）"
-        initialValue={personPrompt === 'rename' ? currentPerson.name : ''}
-        onCancel={() => setPersonPrompt(null)}
+        visible={editingName}
+        title="修改她的称呼"
+        placeholder="输入你对她的称呼（如：小禾）"
+        initialValue={currentPerson.name}
+        onCancel={() => setEditingName(false)}
         onSubmit={async (val) => {
-          const mode = personPrompt;
-          setPersonPrompt(null);
-          if (mode === 'rename') {
-            await engine.updatePerson(currentPerson.id, { name: val });
-          } else {
-            await engine.addPerson(val);
-            setActiveTab(0);
-          }
+          setEditingName(false);
+          await engine.updatePerson(currentPerson.id, { name: val });
         }}
       />
     </AppScreen>

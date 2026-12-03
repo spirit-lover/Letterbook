@@ -76,8 +76,7 @@ export function SettingsScreen({
     | 'level1'
     | 'level2'
     | 'level3'
-    | 'level4a'
-    | 'level4b'
+    | 'level4'
     | 'clearKeys'
     | null
   >(null);
@@ -120,11 +119,11 @@ export function SettingsScreen({
         setNotice({ title: '已清除本机保存的全部 API Key' });
         return;
       }
-      if (act === 'level4b') {
+      if (act === 'level4') {
         await engine.clearAllLocalData();
         setNotice({
-          title: '全库数据已清空重置',
-          detail: '已恢复至首次安装的干净初始状态。',
+          title: '手帐数据已清空重置',
+          detail: '已清除本机保存的档案、聊天原话与草稿，恢复至初始状态。',
         });
         return;
       }
@@ -145,10 +144,6 @@ export function SettingsScreen({
           title: `已清空 ${n} 条聊天原话`,
           detail: '已整理入档的个人档案文字均已安全保留。',
         });
-      } else if (act === 'level4a') {
-        const name = currentPerson?.name ?? '';
-        await engine.deletePersonArchive(currentPersonId);
-        setNotice({ title: `已彻底删除「${name}」的人物档案` });
       }
     } catch (e) {
       setNotice({
@@ -159,7 +154,7 @@ export function SettingsScreen({
   };
 
   const cleanMeta = (() => {
-    const pName = currentPerson?.name ?? '当前人物';
+    const pName = currentPerson?.name ?? '她';
     switch (cleanAction) {
       case 'level1':
         return {
@@ -169,22 +164,17 @@ export function SettingsScreen({
       case 'level2':
         return {
           title: '第 2 级：重置自动提取档案？',
-          detail: `清除「${pName}」由 AI 自动提取的记忆并将原话恢复为“未整理”，但保留你手写的条目与全部原话，方便换模型重提。`,
+          detail: `清除由 AI 自动提取的记忆并将原话恢复为“未整理”，但保留你手写的条目与全部原话，方便换模型重提。`,
         };
       case 'level3':
         return {
           title: '第 3 级：清空聊天原话保留手帐？',
-          detail: `删除「${pName}」导入的全部原始聊天记录以释放空间，但完整保留已整理出的个人档案文字。`,
+          detail: `删除导入的全部原始聊天记录以释放空间，但完整保留已整理出的个人档案文字。`,
         };
-      case 'level4a':
+      case 'level4':
         return {
-          title: `第 4A 级：彻底删除「${pName}」？`,
-          detail: `将永久删除「${pName}」的档案、原话与草稿，此操作不可撤销。`,
-        };
-      case 'level4b':
-        return {
-          title: '第 4B 级：清空本机全库数据？',
-          detail: '将永久删除本机所有人物档案、聊天原话与草稿，恢复至全新初始状态。',
+          title: '第 4 级：清空重置整份手帐？',
+          detail: '将永久删除本机保存的档案、聊天原话与草稿，恢复至首次安装的全新状态。',
         };
       case 'clearKeys':
         return {
@@ -327,26 +317,30 @@ export function SettingsScreen({
           ))}
         </SoftCard>
 
-        {/* 快速生成演示手帐档案入口 */}
-        <SectionHeader title="示例体验" />
-        <SoftCard>
-          <Text style={[typography.body, { color: colors.inkSecondary }]}>
-            想立即预览完整的双栏表格、温柔红线横幅、心愿单原话溯源与回复画像挂载效果？可一键创建一份独立的「小禾」示例档案（不影响你已有的人物数据）。
-          </Text>
-          <PillButton
-            label="创建一份「小禾」示例人物手帐"
-            variant="soft"
-            size="sm"
-            onPress={async () => {
-              await seedDemoArchive(engine);
-              setNotice({
-                title: '已创建「小禾」示例手帐',
-                detail: '返回首页即可体验全套活文档排版、溯源气泡与智能回复画像。',
-              });
-            }}
-            style={{ alignSelf: 'flex-start', marginTop: spacing.md }}
-          />
-        </SoftCard>
+        {/* 仅在尚未建立档案时展示一键初始化示例入口，严禁创建第二个人物 */}
+        {!currentPerson ? (
+          <>
+            <SectionHeader title="示例体验" />
+            <SoftCard>
+              <Text style={[typography.body, { color: colors.inkSecondary }]}>
+                当前尚未建立档案，可一键载入「小禾」示例手帐，预览完整的双栏表格、温柔红线横幅、心愿单原话溯源与回复画像效果。
+              </Text>
+              <PillButton
+                label="载入「小禾」示例手帐"
+                variant="soft"
+                size="sm"
+                onPress={async () => {
+                  await seedDemoArchive(engine);
+                  setNotice({
+                    title: '已载入「小禾」示例手帐',
+                    detail: '返回首页即可体验全套活文档排版、溯源气泡与智能回复画像。',
+                  });
+                }}
+                style={{ alignSelf: 'flex-start', marginTop: spacing.md }}
+              />
+            </SoftCard>
+          </>
+        ) : null}
 
         {/* 4 级安全数据清理中心 */}
         <SectionHeader title="分级安全数据清理中心" />
@@ -355,7 +349,7 @@ export function SettingsScreen({
             <>
               <CleanItemRow
                 title="第 1 级：清理待确认记录"
-                subtitle={`仅清空「${currentPerson.name}」的待确认列表，保留已入档手帐与全部原话`}
+                subtitle="仅清空待确认列表，保留已入档手帐与全部原话"
                 onPress={() => setCleanAction('level1')}
               />
               <CleanItemRow
@@ -368,20 +362,14 @@ export function SettingsScreen({
                 subtitle="删除全部原始聊天记录释放空间，保留整理好的个人档案文字"
                 onPress={() => setCleanAction('level3')}
               />
-              <CleanItemRow
-                title={`第 4A 级：彻底删除「${currentPerson.name}」单人档案`}
-                subtitle="删除该人物及其名下全部记忆、原话与草稿"
-                danger
-                onPress={() => setCleanAction('level4a')}
-              />
             </>
           ) : null}
           <CleanItemRow
-            title="第 4B 级：清空本机全部数据"
-            subtitle="删除全部人物档案与聊天记录，恢复首次安装初始态"
+            title="第 4 级：清空重置整份手帐全部数据"
+            subtitle="彻底清除本机保存的专属档案、聊天原话与草稿，恢复初始态"
             danger
             isLast
-            onPress={() => setCleanAction('level4b')}
+            onPress={() => setCleanAction('level4')}
           />
         </SoftCard>
       </PageScroll>

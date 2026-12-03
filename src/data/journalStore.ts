@@ -176,7 +176,9 @@ export class JournalEngine {
       'setting',
       'current',
     );
-    return str(doc?.value);
+    const savedId = str(doc?.value);
+    if (savedId && this.getPerson(savedId)) return savedId;
+    return this.getPeople()[0]?.id ?? '';
   }
 
   getPeople(): PersonProfile[] {
@@ -332,35 +334,69 @@ export class JournalEngine {
   // ---------------------------------------------------------------------------
 
   /**
-   * 新建人物档案并自动切换为当前选中人物。
+   * 初始化唯一人物档案（单人专属约束：本应用仅保存一个人的信息；若已存在档案则原地更新称呼并返回该唯一档案，绝不新增第二个人物）。
    */
   async addPerson(name: string, motto = ''): Promise<PersonProfile> {
     const cleanName = name.trim();
     if (!cleanName) throw new Error('请输入她的名字或昵称。');
-    const person: PersonProfile = {
-      id: uid(),
-      name: cleanName,
-      motto: motto.trim(),
-      createdAt: new Date().toISOString(),
-    };
-    await this.enqueue(() =>
-      this.commitBatch({
+
+    let resultPerson!: PersonProfile;
+    await this.enqueue(async () => {
+      const existing = this.getPeople()[0];
+      // 单人唯一硬门禁：已存在人物时仅更新该唯一档案，不产生第二个人的记录。
+      if (existing) {
+        resultPerson = {
+          ...existing,
+          name: cleanName,
+          motto: motto.trim() ? motto.trim() : existing.motto,
+        };
+        await this.commitBatch({
+          upserts: [
+            {
+              scope: GLOBAL_SCOPE,
+              kind: 'person',
+              id: existing.id,
+              data: resultPerson,
+            },
+            {
+              scope: GLOBAL_SCOPE,
+              kind: 'setting',
+              id: 'current',
+              data: { id: 'current', value: existing.id },
+            },
+          ],
+        });
+        return;
+      }
+
+      resultPerson = {
+        id: 'sole-person',
+        name: cleanName,
+        motto: motto.trim(),
+        createdAt: new Date().toISOString(),
+      };
+      await this.commitBatch({
         upserts: [
-          { scope: GLOBAL_SCOPE, kind: 'person', id: person.id, data: person },
+          {
+            scope: GLOBAL_SCOPE,
+            kind: 'person',
+            id: resultPerson.id,
+            data: resultPerson,
+          },
           {
             scope: GLOBAL_SCOPE,
             kind: 'setting',
             id: 'current',
-            data: { id: 'current', value: person.id },
+            data: { id: 'current', value: resultPerson.id },
           },
         ],
-      }),
-    );
-    return person;
+      });
+    });
+    return resultPerson;
   }
 
   /**
-   * 修改当前人物称呼或核心守护备忘引言。
+   * 修改唯一人物称呼或核心守护备忘引言。
    */
   async updatePerson(
     personId: string,
@@ -383,24 +419,6 @@ export class JournalEngine {
         ],
       });
     });
-  }
-
-  /**
-   * 切换当前查看的人物档案。
-   */
-  async selectPerson(personId: string): Promise<void> {
-    await this.enqueue(() =>
-      this.commitBatch({
-        upserts: [
-          {
-            scope: GLOBAL_SCOPE,
-            kind: 'setting',
-            id: 'current',
-            data: { id: 'current', value: personId },
-          },
-        ],
-      }),
-    );
   }
 
   /**
@@ -627,12 +645,8 @@ export class JournalEngine {
       }
       if (options?.mapping) {
         const prevMap = this.getSessionMapping(options.mapping.id);
-        if (
-          prevMap &&
-          (prevMap.personId !== personId ||
-            prevMap.selfAccount !== options.mapping.selfAccount)
-        ) {
-          throw new Error('这个会话曾绑定到其他档案或不同本人账号，请核对后再导入。');
+        if (prevMap && prevMap.selfAccount !== options.mapping.selfAccount) {
+          throw new Error('该会话此前绑定的本人账号不一致，请核对本人账号后再导入。');
         }
       }
 
@@ -1248,45 +1262,7 @@ export class JournalEngine {
   }
 
   /**
-   * 第 4A 级清理：彻底删除单个人物档案及其名下全部记忆与原话，自动切换到剩余档案或空状态。
-   */
-  async deletePersonArchive(personId: string): Promise<void> {
-    await this.enqueue(async () => {
-      const deletes: Array<{ scope: string; kind: string; id: string }> = [
-        { scope: GLOBAL_SCOPE, kind: 'person', id: personId },
-      ];
-      const personScope = this.state.get(personId);
-      if (personScope) {
-        for (const [kind, map] of personScope.entries()) {
-          for (const id of map.keys()) {
-            deletes.push({ scope: personId, kind, id });
-          }
-        }
-      }
-      for (const mp of this.getRows<SessionMapping>(GLOBAL_SCOPE, 'mapping')) {
-        if (mp.personId === personId) {
-          deletes.push({ scope: GLOBAL_SCOPE, kind: 'mapping', id: mp.id });
-        }
-      }
-      if (this.organizeCheckpoint?.personId === personId) {
-        deletes.push({ scope: GLOBAL_SCOPE, kind: 'setting', id: 'organize' });
-      }
-
-      const remaining = this.getPeople().filter((p) => p.id !== personId);
-      const upserts: PersistedRecord[] = [
-        {
-          scope: GLOBAL_SCOPE,
-          kind: 'setting',
-          id: 'current',
-          data: { id: 'current', value: remaining[0]?.id ?? '' },
-        },
-      ];
-      await this.commitBatch({ upserts, deletes });
-    });
-  }
-
-  /**
-   * 第 4B 级清理：清空全库所有人物、原话、档案与草稿，恢复至首次安装的干净初始状态。
+   * 第 4 级清理：彻底清空整份手帐全部数据（含唯一人物档案、全部聊天原话、记忆与草稿），恢复至首次安装的干净初始状态。
    */
   async clearAllLocalData(): Promise<void> {
     await this.enqueue(() =>
@@ -1304,9 +1280,12 @@ export class JournalEngine {
 }
 
 /**
- * 为演示预览写入一套对齐风格 C 参考图的精致示例档案种子。
+ * 在尚未建立人物档案时，初始化写入一套对齐风格 C 的「小禾」专属示例手帐数据。
  */
 export async function seedDemoArchive(engine: JournalEngine): Promise<void> {
+  if (engine.getPeople().length > 0) {
+    throw new Error('当前已存在专属手帐档案，为保护已有记录，仅支持在空白初始态载入示例。');
+  }
   const person = await engine.addPerson(
     '小禾',
     '多给她笃定的安全感，有情绪先抱抱安抚再谈事情。',

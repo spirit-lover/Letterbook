@@ -163,26 +163,21 @@ export function ImportWizardScreen({
     }
     setCommitting(true);
     try {
-      const existingMap = engine.getSessionMapping(activeConv.key);
-      const targetWho = existingMap?.personId || personId;
       const resolved = resolveConversationMessages(activeConv, selfAccount);
-      const added = await engine.importMessages(targetWho, resolved, {
+      const added = await engine.importMessages(personId, resolved, {
         manualLinks,
         mapping: {
           id: activeConv.key,
-          personId: targetWho,
+          personId,
           selfAccount,
         },
       });
-      if (targetWho !== engine.currentPersonId) {
-        await engine.selectPerson(targetWho);
-      }
-      const unorgTotal = engine.getUnorganizedMessages(targetWho).length;
+      const unorgTotal = engine.getUnorganizedMessages(personId).length;
       setDoneConfirm({
         added,
         skippedDup: resolved.length - added,
         unorgTotal,
-        targetPersonId: targetWho,
+        targetPersonId: personId,
       });
     } catch (e) {
       setErrNotice(e instanceof Error ? e.message : '导入保存失败');
@@ -194,8 +189,6 @@ export function ImportWizardScreen({
   // 计算当前选中会话的日期跨度、重复条数与分享统计
   const stats = (() => {
     if (!activeConv) return null;
-    const mapped = engine.getSessionMapping(activeConv.key);
-    const targetWho = mapped?.personId || personId;
     let earliest = '';
     let latest = '';
     let dup = 0;
@@ -207,11 +200,11 @@ export function ImportWizardScreen({
         if (!earliest || m.time < earliest) earliest = m.time;
         if (!latest || m.time > latest) latest = m.time;
       }
-      if (engine.getMessage(targetWho, m.id)) dup += 1;
+      if (engine.getMessage(personId, m.id)) dup += 1;
     }
 
     return {
-      targetWho,
+      targetWho: personId,
       dateRange: earliest
         ? `${formatDateLabel(earliest)} — ${formatDateLabel(latest)}`
         : '日期未知',

@@ -297,7 +297,13 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
     expect(validRes.saved).toBe(2);
   });
 
-  test('设置中心 4 级安全数据清理完整闭环', async () => {
+  test('单人唯一约束与设置中心 4 级安全数据清理完整闭环', async () => {
+    // 验证单人唯一硬门禁：再次调用 addPerson 绝不新增第二个人物，而是原地更新唯一档案称呼
+    const updatedSole = await engine.addPerson('楠宝');
+    expect(engine.getPeople()).toHaveLength(1);
+    expect(updatedSole.id).toBe(who);
+    expect(engine.getPerson(who)?.name).toBe('楠宝');
+
     const m1 = createManualMessage('微信', '她', '我喝三分糖', {
       time: '2026-11-01T08:00:00Z',
     });
@@ -350,11 +356,6 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
     expect(engine.getMemories(who).map((f) => f.summary)).toEqual(
       expect.arrayContaining(['绝不冷暴力', '三分糖']),
     );
-
-    const second = await engine.addPerson('备用档案');
-    await engine.deletePersonArchive(who);
-    expect(engine.getPerson(who)).toBeUndefined();
-    expect(engine.currentPersonId).toBe(second.id);
 
     await engine.clearAllLocalData();
     expect(engine.getPeople()).toHaveLength(0);
