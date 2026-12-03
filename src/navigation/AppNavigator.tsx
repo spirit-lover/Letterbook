@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Pressable,
@@ -32,8 +32,9 @@ import {
   PageScroll,
   PillButton,
 } from '@/components/ui/Primitives';
-import { PromptModal } from '@/components/ui/FeedbackModals';
+import { NoticeModal, PromptModal } from '@/components/ui/FeedbackModals';
 import { seedDemoArchive, useJournalStore } from '@/data/journalStore';
+import { useStealthStore } from '@/data/stealthStore';
 import {
   ContextPickerScreen,
   ReplyStandaloneScreen,
@@ -71,6 +72,45 @@ function MainWorkspaceScreen() {
 
   const [activeTab, setActiveTab] = useState<TabIndex>(0);
   const [editingName, setEditingName] = useState(false);
+  const [showPasscodeModal, setShowPasscodeModal] = useState(false);
+  const [passcodeError, setPasscodeError] = useState(false);
+
+  const assistantUnlocked = useStealthStore((s) => s.assistantUnlocked);
+  const verifyAndUnlock = useStealthStore((s) => s.verifyAndUnlock);
+  const lockAssistant = useStealthStore((s) => s.lockAssistant);
+  const loadPasscode = useStealthStore((s) => s.loadPasscode);
+
+  // 记录顶栏装饰小爱心的连续点击时间戳，2.5 秒内连点 5 次触发隐蔽解锁口令弹窗。
+  const secretTapsRef = useRef<number[]>([]);
+
+  useEffect(() => {
+    loadPasscode();
+  }, [loadPasscode]);
+
+  // 若回复模块被重新隐藏且当前停留在回复页签，立即切回手帐首页。
+  useEffect(() => {
+    if (!assistantUnlocked && activeTab === 2) {
+      setActiveTab(0);
+    }
+  }, [assistantUnlocked, activeTab]);
+
+  /**
+   * 隐蔽机关：2.5 秒内连续轻点顶栏小爱心 5 次；未解锁时弹出口令验证，已解锁时直接重新隐藏。
+   */
+  const handleSecretHeartTap = () => {
+    const now = Date.now();
+    const recent = [...secretTapsRef.current.filter((t) => now - t <= 2500), now];
+    secretTapsRef.current = recent;
+    if (recent.length >= 5) {
+      secretTapsRef.current = [];
+      if (assistantUnlocked) {
+        lockAssistant();
+        setActiveTab(0);
+      } else {
+        setShowPasscodeModal(true);
+      }
+    }
+  };
 
   // 显式读取 revision 以响应档案初始化、改名或清空重置。
   void revision;
@@ -120,7 +160,7 @@ function MainWorkspaceScreen() {
         <PromptModal
           visible={editingName}
           title="她的名字或昵称是？"
-          placeholder="输入你对她的称呼（如：小禾 / 楠宝）"
+          placeholder="输入你对她的称呼（如：小禾 / 晚晚）"
           confirmLabel="开启手帐"
           onCancel={() => setEditingName(false)}
           onSubmit={async (name) => {
@@ -134,33 +174,47 @@ function MainWorkspaceScreen() {
 
   return (
     <AppScreen>
-      {/* 风格 C 定制顶栏：唯一专属手帐标题（点击可修改称呼） + 玫瑰胶囊「+ 记一条」 + 设置 */}
+      {/* 风格 C 定制顶栏：点击文字修改称呼，旁边小爱心连点 5 下触发隐蔽解锁机关 */}
       <View style={styles.topHeader}>
-        <Pressable
-          accessibilityRole="button"
-          accessibilityLabel="修改她的称呼"
-          onPress={() => setEditingName(true)}
-          style={({ pressed }) => [
-            styles.personTitleBtn,
-            pressed && { opacity: 0.75 },
-          ]}
-        >
-          <Text
-            numberOfLines={1}
-            style={[typography.heroTitle, { color: colors.ink, flexShrink: 1 }]}
+        <View style={styles.personTitleBtn}>
+          <Pressable
+            accessibilityRole="button"
+            accessibilityLabel="修改她的称呼"
+            onPress={() => setEditingName(true)}
+            style={({ pressed }) => [
+              styles.titleTextHit,
+              pressed && { opacity: 0.75 },
+            ]}
           >
-            {currentPerson.name}的专属手帐
-          </Text>
-          <View style={styles.heartSparkleWrap}>
-            <Heart
+            <Text
+              numberOfLines={1}
+              style={[
+                typography.heroTitle,
+                { color: colors.ink, flexShrink: 1 },
+              ]}
+            >
+              {currentPerson.name}的专属手帐
+            </Text>
+            <Pencil
               size={14}
+              color={colors.inkMuted}
+              style={{ marginLeft: 4 }}
+            />
+          </Pressable>
+
+          <Pressable
+            accessibilityLabel="手帐心形徽标"
+            hitSlop={10}
+            onPress={handleSecretHeartTap}
+            style={styles.secretHeartHit}
+          >
+            <Heart
+              size={15}
               color={colors.accent}
               fill={colors.accent}
-              style={{ marginBottom: 8 }}
             />
-            <Pencil size={14} color={colors.inkMuted} />
-          </View>
-        </Pressable>
+          </Pressable>
+        </View>
 
         <View style={styles.topRightActions}>
           <PillButton
@@ -197,14 +251,16 @@ function MainWorkspaceScreen() {
         </View>
       </View>
 
-      {/* 主体三页签视图（保持 ReplyWorkbench 挂载防瞬时状态丢失） */}
+      {/* 主体页签视图（未解锁时不挂载回复模块） */}
       <View style={styles.bodyContent}>
         {activeTab === 0 ? <NotebookScreen personId={currentPerson.id} /> : null}
         {activeTab === 1 ? <SourcesScreen personId={currentPerson.id} /> : null}
-        {activeTab === 2 ? <ReplyWorkbench personId={currentPerson.id} /> : null}
+        {assistantUnlocked && activeTab === 2 ? (
+          <ReplyWorkbench personId={currentPerson.id} />
+        ) : null}
       </View>
 
-      {/* 风格 C 悬浮大圆角胶囊底栏 */}
+      {/* 风格 C 悬浮大圆角胶囊底栏：默认仅展示「手帐 / 原话」，解锁后才出现「回复」 */}
       <View pointerEvents="box-none" style={styles.floatingBarOuter}>
         <View
           style={[
@@ -220,8 +276,10 @@ function MainWorkspaceScreen() {
             [
               [0, '手帐', BookHeart],
               [1, '原话', MessageSquareQuote],
-              [2, '回复', MessageCircleHeart],
-            ] as const
+              ...(assistantUnlocked
+                ? ([[2, '回复', MessageCircleHeart]] as const)
+                : []),
+            ] as ReadonlyArray<readonly [TabIndex, string, typeof BookHeart]>
           ).map(([idx, label, IconComp]) => {
             const active = activeTab === idx;
             return (
@@ -272,6 +330,31 @@ function MainWorkspaceScreen() {
           setEditingName(false);
           await engine.updatePerson(currentPerson.id, { name: val });
         }}
+      />
+
+      {/* 低调口令验证弹窗（文案刻意不出现任何敏感词） */}
+      <PromptModal
+        visible={showPasscodeModal}
+        title="验证手帐口令"
+        placeholder="请输入口令"
+        confirmLabel="验证"
+        onCancel={() => setShowPasscodeModal(false)}
+        onSubmit={async (val) => {
+          setShowPasscodeModal(false);
+          const ok = await verifyAndUnlock(val);
+          if (ok) {
+            setActiveTab(2);
+          } else {
+            setPasscodeError(true);
+          }
+        }}
+      />
+
+      <NoticeModal
+        visible={passcodeError}
+        title="口令未匹配"
+        detail="未执行任何更改。"
+        onClose={() => setPasscodeError(false)}
       />
     </AppScreen>
   );
@@ -389,13 +472,21 @@ const styles = StyleSheet.create({
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    gap: 2,
     minHeight: 44,
   },
-  heartSparkleWrap: {
+  titleTextHit: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 2,
+    flexShrink: 1,
+    minHeight: 44,
+  },
+  secretHeartHit: {
+    width: 34,
+    height: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 6,
   },
   topRightActions: {
     flexDirection: 'row',

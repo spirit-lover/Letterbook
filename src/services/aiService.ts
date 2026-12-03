@@ -167,6 +167,7 @@ function unwrapChatCompletionEnvelope(envelope: Record<string, unknown>): Record
  */
 export class AiService {
   private readonly fetchImpl: FetchLike;
+  private readonly useCustomFetch: boolean;
 
   constructor(
     public readonly config: Pick<ModelEndpointConfig, 'base' | 'model' | 'apiKey'> & {
@@ -175,100 +176,77 @@ export class AiService {
     customFetch?: FetchLike,
   ) {
     this.fetchImpl = customFetch ?? fetch;
+    this.useCustomFetch = Boolean(customFetch);
   }
 
   /**
-   * 从服务商接口拉取当前账号可用模型列表（支持百炼分页及本地 Web 同源目录转发）。
+   * 从服务商接口拉取当前账号可用模型列表（兼容标准 OpenAI `/models` 与阿里云百炼目录结构，并在本地 Web 自动走本机同源代理防 CORS 拦截）。
    */
   async fetchAvailableModels(requireVision = false): Promise<string[]> {
     const key = this.config.apiKey.trim();
     if (!key) throw new Error('请先填写服务商 API Key。');
 
-    const chatUrl = new URL(buildChatCompletionsUrl(this.config.base));
+    const chatUrlStr = buildChatCompletionsUrl(this.config.base);
     const provider = this.config.provider ?? inferProviderFromBase(this.config.base);
-    const isBailian = provider === 'qwen';
+    // 将标准 /chat/completions 确定性替换为 /models，避免相对路径解析在不同端出现层级偏差。
+    const targetUrl = chatUrlStr.replace(/\/chat\/completions$/, '/models');
     const models = new Set<string>();
-    let received = 0;
 
-    for (let page = 1; ; page++) {
-      let targetUrl: string;
-      if (isBailian) {
-        const isLocalWeb =
-          Platform.OS === 'web' &&
-          typeof window !== 'undefined' &&
-          (window.location.hostname === 'localhost' ||
-            window.location.hostname === '127.0.0.1');
-        if (isLocalWeb) {
-          targetUrl = `${window.location.origin}/letterbook-catalog/bailian/${page}`;
-        } else {
-          const u = new URL(chatUrl.origin);
-          u.pathname = '/api/v1/models';
-          u.searchParams.set('page_no', String(page));
-          u.searchParams.set('page_size', '100');
-          u.searchParams.set('capabilities', 'TG');
-          targetUrl = u.toString();
-        }
-      } else {
-        targetUrl = new URL('../models', chatUrl.toString()).toString();
-      }
-
-      const res = await this.fetchWithDeadline(
-        targetUrl,
-        {
-          method: 'GET',
-          headers: {
-            Authorization: `Bearer ${key}`,
-            Accept: 'application/json',
-          },
+    const res = await this.fetchWithDeadline(
+      targetUrl,
+      {
+        method: 'GET',
+        headers: {
+          Authorization: `Bearer ${key}`,
+          Accept: 'application/json',
         },
-        20_000,
-      );
+      },
+      25_000,
+    );
 
-      if (res.status !== 200) {
-        const hint =
-          res.status === 401 || res.status === 403
-            ? '请检查 API Key 是否正确及是否有访问权限。'
-            : res.status === 404 || res.status === 405
-              ? '该接口未开放目录查询，可直接在下方手动输入模型名称。'
-              : '请稍后重试，或直接手动输入模型名称。';
-        throw new Error(`获取模型目录失败（HTTP ${res.status}），${hint}`);
+    if (res.status !== 200) {
+      const hint =
+        res.status === 401 || res.status === 403
+          ? '请检查 API Key 是否正确及是否有访问权限。'
+          : res.status === 404 || res.status === 405
+            ? '该接口未开放目录查询，可直接在下方手动输入模型名称。'
+            : '请稍后重试，或直接手动输入模型名称。';
+      throw new Error(`获取模型目录失败（HTTP ${res.status}），${hint}`);
+    }
+
+    const payload = (await res.json()) as Record<string, unknown>;
+    const output =
+      typeof payload.output === 'object' && payload.output !== null
+        ? (payload.output as Record<string, unknown>)
+        : null;
+    const entries = Array.isArray(payload.data)
+      ? payload.data
+      : Array.isArray(output?.models)
+        ? output.models
+        : null;
+    if (!entries) {
+      throw new Error('服务商未返回可识别的模型目录数组。');
+    }
+
+    for (const entry of entries) {
+      if (typeof entry !== 'object' || entry === null) continue;
+      const row = entry as Record<string, unknown>;
+      const rawId = str(row.id ?? row.model).trim();
+      if (!rawId) continue;
+      const cleanId =
+        provider === 'google' ? rawId.replace(/^models\//, '') : rawId;
+
+      const dummyCfg = { provider, base: this.config.base, model: cleanId };
+      if (requireVision) {
+        if (supportsDirectVision(dummyCfg)) models.add(cleanId);
+      } else if (
+        !cleanId.includes('embed') &&
+        !cleanId.includes('whisper') &&
+        !cleanId.includes('tts') &&
+        !cleanId.includes('dall-e')
+      ) {
+        models.add(cleanId);
       }
-
-      const payload = (await res.json()) as Record<string, unknown>;
-      const output =
-        typeof payload.output === 'object' && payload.output !== null
-          ? (payload.output as Record<string, unknown>)
-          : null;
-      const entries = isBailian ? output?.models : payload.data;
-      if (!Array.isArray(entries)) {
-        throw new Error('服务商未返回可识别的模型目录数组。');
-      }
-
-      for (const entry of entries) {
-        if (typeof entry !== 'object' || entry === null) continue;
-        const row = entry as Record<string, unknown>;
-        const rawId = str(row[isBailian ? 'model' : 'id']).trim();
-        if (!rawId) continue;
-        const cleanId =
-          provider === 'google' ? rawId.replace(/^models\//, '') : rawId;
-
-        const dummyCfg = { provider, base: this.config.base, model: cleanId };
-        if (requireVision) {
-          if (supportsDirectVision(dummyCfg)) models.add(cleanId);
-        } else if (
-          !cleanId.includes('embed') &&
-          !cleanId.includes('whisper') &&
-          !cleanId.includes('tts') &&
-          !cleanId.includes('dall-e')
-        ) {
-          models.add(cleanId);
-        }
-      }
-
-      if (!isBailian) break;
-      received += entries.length;
-      const total = typeof output?.total === 'number' ? output.total : 0;
-      if (entries.length === 0 || received >= total) break;
     }
 
     return Array.from(models).sort();
@@ -796,6 +774,10 @@ export class AiService {
     return unwrapChatCompletionEnvelope(decodeModelJsonObject(rawText));
   }
 
+  /**
+   * 带超时控制的网络请求：在本地 Web（localhost / 127.0.0.1）下优先通过本机同源 `/__local_ai_proxy` 中间件代发，
+   * 彻底避免浏览器 CORS 预检拦截；若当前环境未启用本机代理则自动回退浏览器原生直连。
+   */
   private async fetchWithDeadline(
     url: string,
     init: RequestInit,
@@ -807,7 +789,34 @@ export class AiService {
       controller?.abort();
     }, deadlineMs);
 
+    const isLocalWeb =
+      !this.useCustomFetch &&
+      Platform.OS === 'web' &&
+      typeof window !== 'undefined' &&
+      (window.location.hostname === 'localhost' ||
+        window.location.hostname === '127.0.0.1');
+
     try {
+      if (isLocalWeb) {
+        const proxyUrl = `${window.location.origin}/__local_ai_proxy`;
+        const baseHeaders =
+          init.headers && typeof init.headers === 'object'
+            ? (init.headers as Record<string, string>)
+            : {};
+        const proxyRes = await this.fetchImpl(proxyUrl, {
+          ...init,
+          headers: {
+            ...baseHeaders,
+            'X-Letterbook-Target': url,
+          },
+          ...(controller ? { signal: controller.signal } : {}),
+        });
+        // 若本地静态托管未挂载 /__local_ai_proxy（404），平滑回退浏览器原生直连。
+        if (proxyRes.status !== 404) {
+          return proxyRes;
+        }
+      }
+
       return await this.fetchImpl(url, {
         ...init,
         ...(controller ? { signal: controller.signal } : {}),
@@ -816,7 +825,9 @@ export class AiService {
       if (e instanceof Error && e.name === 'AbortError') {
         throw new ResponseTimeoutError();
       }
-      throw new Error('无法连接模型服务，请检查网络或跨域配置。');
+      throw new Error(
+        '无法连接模型服务。若正在运行本地网页版，请重启 `npm run web` 加载本机代理配置，并确认网络与代理正常。',
+      );
     } finally {
       clearTimeout(timer);
     }

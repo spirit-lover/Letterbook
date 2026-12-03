@@ -19,6 +19,7 @@ import {
 } from 'lucide-react-native';
 import { EmptyStateCard, PillButton } from '@/components/ui/Primitives';
 import { useJournalStore } from '@/data/journalStore';
+import { useStealthStore } from '@/data/stealthStore';
 import { ChatMessage, PlatformName } from '@/domain/types';
 import { formatDateTimeLabel } from '@/domain/utils';
 import { RootStackParamList } from '@/navigation/types';
@@ -38,10 +39,12 @@ const PLATFORM_FILTERS: ReadonlyArray<'全部' | PlatformName> = [
  */
 const MessageTimelineItem = memo(function MessageTimelineItem({
   item,
+  showReplyAction,
   onOpenThread,
   onReply,
 }: {
   item: ChatMessage;
+  showReplyAction: boolean;
   onOpenThread: (msgId: string) => void;
   onReply: (msgId: string) => void;
 }) {
@@ -118,20 +121,22 @@ const MessageTimelineItem = memo(function MessageTimelineItem({
                 上下文
               </Text>
             </Pressable>
-            <Pressable
-              hitSlop={8}
-              onPress={() => onReply(item.id)}
-              style={[
-                styles.inlineAction,
-                styles.replyPill,
-                { backgroundColor: colors.accentSoft },
-              ]}
-            >
-              <Sparkles size={11} color={colors.accent} />
-              <Text style={[typography.micro, { color: colors.accent }]}>
-                帮我回
-              </Text>
-            </Pressable>
+            {showReplyAction ? (
+              <Pressable
+                hitSlop={8}
+                onPress={() => onReply(item.id)}
+                style={[
+                  styles.inlineAction,
+                  styles.replyPill,
+                  { backgroundColor: colors.accentSoft },
+                ]}
+              >
+                <Sparkles size={11} color={colors.accent} />
+                <Text style={[typography.micro, { color: colors.accent }]}>
+                  帮我回
+                </Text>
+              </Pressable>
+            ) : null}
           </View>
         ) : null}
       </View>
@@ -148,6 +153,7 @@ export function SourcesScreen({ personId }: { personId: string }) {
   const navigation = useNavigation<NavProp>();
   const engine = useJournalStore((s) => s.engine);
   const revision = useJournalStore((s) => s.revision);
+  const assistantUnlocked = useStealthStore((s) => s.assistantUnlocked);
 
   const [platformFilter, setPlatformFilter] = useState<'全部' | PlatformName>('全部');
   const [query, setQuery] = useState('');
@@ -210,11 +216,12 @@ export function SourcesScreen({ personId }: { personId: string }) {
     ({ item }: { item: ChatMessage }) => (
       <MessageTimelineItem
         item={item}
+        showReplyAction={assistantUnlocked}
         onOpenThread={handleOpenThread}
         onReply={handleReply}
       />
     ),
-    [handleOpenThread, handleReply],
+    [assistantUnlocked, handleOpenThread, handleReply],
   );
 
   const keyExtractor = useCallback((item: ChatMessage) => item.id, []);

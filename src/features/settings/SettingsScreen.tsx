@@ -10,7 +10,9 @@ import {
 import { NativeStackScreenProps } from '@react-navigation/native-stack';
 import {
   ChevronRight,
+  EyeOff,
   KeyRound,
+  Lock,
   Moon,
   Sparkles,
   Sun,
@@ -36,6 +38,7 @@ import {
   MODEL_PROVIDERS,
 } from '@/data/credentialStore';
 import { seedDemoArchive, useJournalStore } from '@/data/journalStore';
+import { useStealthStore } from '@/data/stealthStore';
 import {
   ModelEndpointConfig,
   ModelFeatureKey,
@@ -72,6 +75,10 @@ export function SettingsScreen({
     null,
   );
   const [addingPersona, setAddingPersona] = useState(false);
+  const [editingPasscode, setEditingPasscode] = useState(false);
+  const assistantUnlocked = useStealthStore((s) => s.assistantUnlocked);
+  const lockAssistant = useStealthStore((s) => s.lockAssistant);
+  const updatePasscode = useStealthStore((s) => s.updatePasscode);
   const [cleanAction, setCleanAction] = useState<
     | 'level1'
     | 'level2'
@@ -186,6 +193,10 @@ export function SettingsScreen({
     }
   })();
 
+  const visibleModelFeatures = MODEL_FEATURES.filter(
+    (f) => assistantUnlocked || f.key !== 'reply',
+  );
+
   return (
     <AppScreen>
       <SubPageHeader title="设置与数据中心" onBack={() => navigation.goBack()} />
@@ -250,7 +261,7 @@ export function SettingsScreen({
         </Text>
 
         <SoftCard padded={false}>
-          {MODEL_FEATURES.map((feat, idx) => {
+          {visibleModelFeatures.map((feat, idx) => {
             const cfg = featureConfigs[feat.key];
             const preset = cfg
               ? MODEL_PROVIDERS.find((p) => p.key === cfg.provider)
@@ -261,7 +272,7 @@ export function SettingsScreen({
                 onPress={() => setEditingFeature(feat.key)}
                 style={[
                   styles.settingRow,
-                  idx < MODEL_FEATURES.length - 1 && {
+                  idx < visibleModelFeatures.length - 1 && {
                     borderBottomWidth: StyleSheet.hairlineWidth,
                     borderBottomColor: colors.border,
                   },
@@ -287,35 +298,90 @@ export function SettingsScreen({
           })}
         </SoftCard>
 
-        {/* 沟通语气人设管理 */}
-        <SectionHeader
-          title="回复语气人设"
-          actionLabel="新增人设"
-          onAction={() => setAddingPersona(true)}
-        />
-        <SoftCard padded={false}>
-          {personas.map((p, idx) => (
-            <View
-              key={p.id}
-              style={[
-                styles.settingRow,
-                idx < personas.length - 1 && {
-                  borderBottomWidth: StyleSheet.hairlineWidth,
-                  borderBottomColor: colors.border,
-                },
-              ]}
-            >
-              <View style={styles.flexOne}>
-                <Text style={[typography.bodyMedium, { color: colors.ink }]}>
-                  {p.name}
-                </Text>
-                <Text style={[typography.micro, { color: colors.inkMuted }]}>
-                  {p.instruction}
-                </Text>
-              </View>
-            </View>
-          ))}
-        </SoftCard>
+        {/* 仅在解锁隐蔽模块后展示回复人设与口令管理，平时完全无痕 */}
+        {assistantUnlocked ? (
+          <>
+            <SectionHeader
+              title="回复语气人设"
+              actionLabel="新增人设"
+              onAction={() => setAddingPersona(true)}
+            />
+            <SoftCard padded={false}>
+              {personas.map((p, idx) => (
+                <View
+                  key={p.id}
+                  style={[
+                    styles.settingRow,
+                    idx < personas.length - 1 && {
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                      borderBottomColor: colors.border,
+                    },
+                  ]}
+                >
+                  <View style={styles.flexOne}>
+                    <Text
+                      style={[typography.bodyMedium, { color: colors.ink }]}
+                    >
+                      {p.name}
+                    </Text>
+                    <Text
+                      style={[typography.micro, { color: colors.inkMuted }]}
+                    >
+                      {p.instruction}
+                    </Text>
+                  </View>
+                </View>
+              ))}
+            </SoftCard>
+
+            <SectionHeader title="隐藏模块安全设置" />
+            <SoftCard padded={false}>
+              <Pressable
+                onPress={() => setEditingPasscode(true)}
+                style={[
+                  styles.settingRow,
+                  {
+                    borderBottomWidth: StyleSheet.hairlineWidth,
+                    borderBottomColor: colors.border,
+                  },
+                ]}
+              >
+                <Lock size={17} color={colors.accent} />
+                <View style={styles.flexOne}>
+                  <Text style={[typography.bodyMedium, { color: colors.ink }]}>
+                    修改解锁口令
+                  </Text>
+                  <Text style={[typography.micro, { color: colors.inkMuted }]}>
+                    连点首页顶栏小爱心 5 次后需要验证此口令（初始口令 520）
+                  </Text>
+                </View>
+                <ChevronRight size={15} color={colors.inkMuted} />
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  lockAssistant();
+                  setNotice({
+                    title: '已重新隐藏回复模块',
+                    detail: '底栏入口与相关设置项均已无痕隐藏。',
+                  });
+                }}
+                style={styles.settingRow}
+              >
+                <EyeOff size={17} color={colors.inkSecondary} />
+                <View style={styles.flexOne}>
+                  <Text style={[typography.bodyMedium, { color: colors.ink }]}>
+                    立即隐藏回复模块
+                  </Text>
+                  <Text style={[typography.micro, { color: colors.inkMuted }]}>
+                    立即锁回隐藏状态（重启或刷新应用也会自动隐藏）
+                  </Text>
+                </View>
+                <ChevronRight size={15} color={colors.inkMuted} />
+              </Pressable>
+            </SoftCard>
+          </>
+        ) : null}
 
         {/* 仅在尚未建立档案时展示一键初始化示例入口，严禁创建第二个人物 */}
         {!currentPerson ? (
@@ -402,6 +468,27 @@ export function SettingsScreen({
           } catch (e) {
             setNotice({
               title: '保存失败',
+              detail: e instanceof Error ? e.message : '',
+            });
+          }
+        }}
+      />
+
+      {/* 修改解锁口令弹窗 */}
+      <PromptModal
+        visible={editingPasscode}
+        title="设置新的解锁口令"
+        placeholder="输入自定义数字或简短暗语"
+        confirmLabel="保存口令"
+        onCancel={() => setEditingPasscode(false)}
+        onSubmit={async (next) => {
+          setEditingPasscode(false);
+          try {
+            await updatePasscode(next);
+            setNotice({ title: '已更新解锁口令' });
+          } catch (e) {
+            setNotice({
+              title: '修改未完成',
               detail: e instanceof Error ? e.message : '',
             });
           }

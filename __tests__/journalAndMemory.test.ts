@@ -9,7 +9,7 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
 
   beforeEach(async () => {
     engine = await JournalEngine.open(createMemoryStorageBackend());
-    const p = await engine.addPerson('小禾', '你要带楠宝走出自我怀疑泥潭。');
+    const p = await engine.addPerson('小禾', '多给她笃定的安全感，先接住情绪再沟通。');
     who = p.id;
   });
 
@@ -17,7 +17,7 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
     await engine.upsertMemory(who, {
       section: 'profile',
       slot: '姓名',
-      summary: '洪亚楠',
+      summary: '林小禾',
     });
     await engine.upsertMemory(who, {
       section: 'likes',
@@ -63,12 +63,12 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
       engine.getMemories(who),
     );
     expect(md).toContain('# 小禾');
-    expect(md).toContain('## 个人简介：\n姓名：洪亚楠');
+    expect(md).toContain('## 个人简介：\n姓名：林小禾');
     expect(md).toContain('| 花 | 满天星和玫瑰，郁金香 |');
     expect(md).toContain('| 骗人 | 无论任何事都不能骗她 |');
     expect(md).toContain('- [x] 发文字时最后不要加emoji表情，显的老气');
     expect(md).toContain('- [ ] 说话多思考思考，不要主观臆断');
-    expect(md).toContain('# 你要带楠宝走出自我怀疑泥潭。');
+    expect(md).toContain('# 多给她笃定的安全感，先接住情绪再沟通。');
   });
 
   test('一般身体感受（累/困）只留在原话中，明确症状与经期独立入档', async () => {
@@ -230,7 +230,7 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
       '以后发文字最后不加老气emoji了',
       { time: '2026-11-10T08:10:00Z' },
     );
-    const herSelfTalk = createManualMessage('微信', '她', '我是安徽阜阳人，天秤座', {
+    const herSelfTalk = createManualMessage('微信', '她', '我是苏州人，天秤座', {
       time: '2026-11-10T08:15:00Z',
     });
 
@@ -288,7 +288,7 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
           source: herSelfTalk.id,
           section: 'profile',
           slot: '老家与星座',
-          summary: '安徽阜阳人，天秤座',
+          summary: '苏州人，天秤座',
           about: 'her',
           clear: true,
         },
@@ -299,10 +299,10 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
 
   test('单人唯一约束与设置中心 4 级安全数据清理完整闭环', async () => {
     // 验证单人唯一硬门禁：再次调用 addPerson 绝不新增第二个人物，而是原地更新唯一档案称呼
-    const updatedSole = await engine.addPerson('楠宝');
+    const updatedSole = await engine.addPerson('晚晚');
     expect(engine.getPeople()).toHaveLength(1);
     expect(updatedSole.id).toBe(who);
-    expect(engine.getPerson(who)?.name).toBe('楠宝');
+    expect(engine.getPerson(who)?.name).toBe('晚晚');
 
     const m1 = createManualMessage('微信', '她', '我喝三分糖', {
       time: '2026-11-01T08:00:00Z',

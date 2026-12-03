@@ -23,6 +23,7 @@ import {
 } from '@/components/ui/Primitives';
 import { ActionSheetModal, ConfirmModal, NoticeModal } from '@/components/ui/FeedbackModals';
 import { useJournalStore } from '@/data/journalStore';
+import { useStealthStore } from '@/data/stealthStore';
 import { EXTRACTABLE_SECTION_KEYS, getSectionDef } from '@/domain/sections';
 import { ChatMessage, ProfileSectionKey } from '@/domain/types';
 import { formatDateTimeLabel } from '@/domain/utils';
@@ -76,6 +77,7 @@ export function MemoryDetailScreen({
   const { colors } = useAppTheme();
   const engine = useJournalStore((s) => s.engine);
   const revision = useJournalStore((s) => s.revision);
+  const assistantUnlocked = useStealthStore((s) => s.assistantUnlocked);
   const [confirmDelete, setConfirmDelete] = useState(false);
 
   const memory = useMemo(
@@ -222,7 +224,7 @@ export function MemoryDetailScreen({
                     })
                   }
                 />
-                {msg.speaker === '她' ? (
+                {assistantUnlocked && msg.speaker === '她' ? (
                   <PillButton
                     size="sm"
                     variant="outline"

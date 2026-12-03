@@ -23,8 +23,8 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
       metadata: {
         application: 'Moect',
         version: '1.3.3',
-        session: 'wxid_nanbao',
-        name: '楠宝',
+        session: 'wxid_xiaohe',
+        name: '小禾',
       },
       messages: [
         {
@@ -32,8 +32,8 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
           server_id: '80001',
           create_time: 1762000000,
           time_str: '2025-11-01 20:26:40',
-          sender: '楠宝',
-          sender_wxid: 'wxid_nanbao',
+          sender: '小禾',
+          sender_wxid: 'wxid_xiaohe',
           is_sender: false,
           text: '我喜欢满天星和郁金香，不能吃乳制品哦',
           kind: 'text',
@@ -49,7 +49,7 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
           kind: 'text',
           quote: {
             server_id: '80001',
-            sender: '楠宝',
+            sender: '小禾',
             text: '我喜欢满天星和郁金香，不能吃乳制品哦',
           },
         },
@@ -57,8 +57,8 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
           local_id: 3,
           server_id: '80003',
           create_time: 1762000120,
-          sender: '楠宝',
-          sender_wxid: 'wxid_nanbao',
+          sender: '小禾',
+          sender_wxid: 'wxid_xiaohe',
           is_sender: false,
           text: '周末火锅店推荐',
           kind: 'link',
@@ -71,14 +71,14 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
           local_id: 4,
           server_id: '80004',
           create_time: 1762000180,
-          sender: '楠宝',
-          sender_wxid: 'wxid_nanbao',
+          sender: '小禾',
+          sender_wxid: 'wxid_xiaohe',
           is_sender: false,
           text: '[聊天记录]',
           kind: 'forward',
           forward: {
             title: '闺蜜的聊天记录',
-            messages: [{ sender: '钱佳怡', text: '下次一起买盲盒' }],
+            messages: [{ sender: '小夏', text: '下次一起买盲盒' }],
           },
         },
       ],
@@ -94,7 +94,7 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
     expect(resolved[0].speaker).toBe('她');
     expect(resolved[1].speaker).toBe('我');
     expect(resolved[1].replyToId).toBe(resolved[0].id);
-    expect(resolved[1].text).toContain('[引用 楠宝:');
+    expect(resolved[1].text).toContain('[引用 小禾:');
     expect(resolved[1].authored).toBe('记下来啦');
     expect(resolved[2].isShare).toBe(true);
     expect(resolved[2].url).toBe('https://example.com/hotpot');
@@ -191,7 +191,7 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
         _type: 'header',
         chatlab: { version: '0.0.2', generator: 'douyin-chat-export' },
         meta: {
-          name: '与楠宝的对话',
+          name: '与小禾的对话',
           platform: 'douyin',
           type: 'private',
           ownerId: 'uid_me',
@@ -200,7 +200,7 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
       JSON.stringify({
         _type: 'member',
         platformId: 'uid_her',
-        accountName: '楠宝',
+        accountName: '小禾',
       }),
       JSON.stringify({
         _type: 'message',
@@ -216,7 +216,7 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
         timestamp: 1762100060,
         type: 24,
         content:
-          '[分享视频] 南通周末探店 | @美食家 | https://www.douyin.com/video/739001\n楠宝: 这家清蒸茄子看起来好好吃',
+          '[分享视频] 周末探店 | @美食家 | https://www.douyin.com/video/739001\n小禾: 这家清蒸茄子看起来好好吃',
         platformMessageId: 'dy_2',
       }),
       JSON.stringify({
@@ -232,7 +232,7 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
 
     const conv = parseExportFile(lines)[0];
     expect(conv.platform).toBe('抖音');
-    expect(conv.name).toBe('楠宝');
+    expect(conv.name).toBe('小禾');
     const msgs = resolveConversationMessages(conv, 'uid_me');
     expect(msgs).toHaveLength(3);
     expect(msgs[0].text).toBe('[图片]');
@@ -245,7 +245,7 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
     const xhsJson = JSON.stringify([
       {
         id: 'x1',
-        nickname: '楠宝',
+        nickname: '小禾',
         isMe: false,
         timestamp: '2026-10-05 14:20:00',
         content: '我超喜欢哈利波特和柯南的盲盒谷子',
@@ -258,13 +258,13 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
         content: '下次逛街一起去抽盲盒',
       },
     ]);
-    const c1 = parseExportFile(xhsJson, { fileName: '小红书_楠宝.json' })[0];
+    const c1 = parseExportFile(xhsJson, { fileName: '小红书_小禾.json' })[0];
     expect(c1.platform).toBe('小红书');
     expect(resolveConversationMessages(c1, '我')[0].speaker).toBe('她');
 
     const xhsTxt = [
       '小红书私信记录',
-      '[2026-10-06 21:00:00] 楠宝',
+      '[2026-10-06 21:00:00] 小禾',
       '我有 3D 眩晕打不了电脑游戏',
       '平时只玩和平精英手游',
       '',
@@ -311,12 +311,12 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
       metadata: {
         application: 'Moect',
         session: 'wx-friend-4k',
-        name: '楠宝',
+        name: '小禾',
       },
       messages: Array.from({ length: total }, (_, i) => ({
         server_id: `90000${String(i).padStart(5, '0')}`,
         sender_wxid: i % 2 === 0 ? 'wx-friend-4k' : 'wx-self',
-        sender: i % 2 === 0 ? '楠宝' : '我',
+        sender: i % 2 === 0 ? '小禾' : '我',
         is_sender: i % 2 === 1,
         text: i === 1999 ? '我喜欢喝桂花乌龙三分糖' : `日常对话记录第 ${i} 条`,
         create_time: 1760000000 + i * 60,
@@ -328,7 +328,7 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
     const conv = parseExportFile(JSON.stringify(raw))[0];
     const resolved = resolveConversationMessages(conv, 'wx-self');
     const engine = await JournalEngine.open(createMemoryStorageBackend());
-    const person = await engine.addPerson('楠宝');
+    const person = await engine.addPerson('小禾');
 
     expect(await engine.importMessages(person.id, resolved)).toBe(total);
     expect(await engine.importMessages(person.id, resolved)).toBe(0);

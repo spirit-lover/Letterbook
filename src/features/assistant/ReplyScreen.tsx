@@ -19,6 +19,7 @@ import {
   CheckSquare,
   Copy,
   Eye,
+  EyeOff,
   ImagePlus,
   Layers,
   Pencil,
@@ -45,6 +46,7 @@ import {
   supportsDirectVision,
 } from '@/data/credentialStore';
 import { useJournalStore } from '@/data/journalStore';
+import { useStealthStore } from '@/data/stealthStore';
 import { buildProfileDigest, ProfileReplyDigest } from '@/domain/markdown';
 import { getSectionDef, isHerValidMemory } from '@/domain/sections';
 import {
@@ -85,6 +87,7 @@ export function ReplyWorkbench({
   const navigation = useNavigation<NavProp>();
   const engine = useJournalStore((s) => s.engine);
   const revision = useJournalStore((s) => s.revision);
+  const lockAssistant = useStealthStore((s) => s.lockAssistant);
 
   const savedDraft = useMemo(
     () => engine?.getReplyDraft(personId),
@@ -406,6 +409,22 @@ export function ReplyWorkbench({
   return (
     <>
       <PageScroll>
+        {/* 一键重新隐藏回复模块快捷条（仅在主工作台展示） */}
+        {!standalone ? (
+          <View style={styles.stealthTopRow}>
+            <Text style={[typography.micro, { color: colors.inkMuted }]}>
+              已临时解锁 · 重开应用将自动隐藏
+            </Text>
+            <PillButton
+              size="sm"
+              variant="outline"
+              label="立即隐藏"
+              icon={<EyeOff size={13} color={colors.inkSecondary} />}
+              onPress={lockAssistant}
+            />
+          </View>
+        ) : null}
+
         {/* 档案画像与上下文自动挂载状态卡 */}
         <SoftCard style={{ marginTop: spacing.xs }}>
           <View style={styles.switchRow}>
@@ -1122,6 +1141,12 @@ function DigestPreviewModal({
 const styles = StyleSheet.create({
   flexOne: {
     flex: 1,
+  },
+  stealthTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: spacing.xs,
   },
   switchRow: {
     flexDirection: 'row',

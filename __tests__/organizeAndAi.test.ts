@@ -4,6 +4,10 @@ import {
 } from '@/data/credentialStore';
 import { JournalEngine } from '@/data/journalStore';
 import {
+  DEFAULT_STEALTH_PASSCODE,
+  useStealthStore,
+} from '@/data/stealthStore';
+import {
   createMemorySecretBackend,
   createMemoryStorageBackend,
 } from '@/data/storageBackend';
@@ -101,7 +105,7 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
   test('断点续传分幕引擎：支持 DeepSeek、中途暂停、冷启动恢复、失败幕单独重试与同槽位聚合', async () => {
     const sharedStorage = createMemoryStorageBackend();
     let journal = await JournalEngine.open(sharedStorage);
-    const person = await journal.addPerson('楠宝');
+    const person = await journal.addPerson('小禾');
     const who = person.id;
 
     // 构造间隔 2 小时的 4 幕对话（夹杂表情噪音）
@@ -272,5 +276,70 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
     expect(flowers[0].summary).toContain('品种 1');
     expect(flowers[0].summary).toContain('品种 2');
     expect(flowers[0].summary).toContain('品种 3');
+  });
+
+  test('回复模块隐蔽解锁状态机：默认隐藏、口令校验解锁、支持修改自定义口令与一键重锁', async () => {
+    const secretBackend = createMemorySecretBackend();
+    useStealthStore.setState({
+      assistantUnlocked: false,
+      passcode: DEFAULT_STEALTH_PASSCODE,
+    });
+
+    expect(useStealthStore.getState().assistantUnlocked).toBe(false);
+    expect(
+      await useStealthStore.getState().verifyAndUnlock('wrong', secretBackend),
+    ).toBe(false);
+    expect(useStealthStore.getState().assistantUnlocked).toBe(false);
+
+    expect(
+      await useStealthStore
+        .getState()
+        .verifyAndUnlock(DEFAULT_STEALTH_PASSCODE, secretBackend),
+    ).toBe(true);
+    expect(useStealthStore.getState().assistantUnlocked).toBe(true);
+
+    await useStealthStore.getState().updatePasscode('love99', secretBackend);
+    useStealthStore.getState().lockAssistant();
+    expect(useStealthStore.getState().assistantUnlocked).toBe(false);
+
+    expect(
+      await useStealthStore
+        .getState()
+        .verifyAndUnlock(DEFAULT_STEALTH_PASSCODE, secretBackend),
+    ).toBe(false);
+    expect(
+      await useStealthStore.getState().verifyAndUnlock('love99', secretBackend),
+    ).toBe(true);
+  });
+
+  test('模型目录查询兼容标准 OpenAI /models 与阿里云百炼兼容模式目录结构', async () => {
+    let requestedUrl = '';
+    const ai = new AiService(
+      {
+        provider: 'qwen',
+        base: 'https://dashscope.aliyuncs.com/compatible-mode/v1',
+        model: 'qwen-plus',
+        apiKey: 'sk-bailian',
+      },
+      async (url) => {
+        requestedUrl = String(url);
+        return makeJsonResponse({
+          data: [
+            { id: 'qwen-plus' },
+            { id: 'qwen-vl-max' },
+            { id: 'text-embedding-v3' },
+          ],
+        });
+      },
+    );
+
+    const textModels = await ai.fetchAvailableModels(false);
+    expect(requestedUrl).toBe(
+      'https://dashscope.aliyuncs.com/compatible-mode/v1/models',
+    );
+    expect(textModels).toEqual(['qwen-plus', 'qwen-vl-max']);
+
+    const visionModels = await ai.fetchAvailableModels(true);
+    expect(visionModels).toEqual(['qwen-vl-max']);
   });
 });
