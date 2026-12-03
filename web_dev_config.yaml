@@ -1,6 +1,0 @@
-# 百炼不接受浏览器的跨域预检。只转发固定模型目录，以页码取回文本模型。
-server:
-  proxy:
-    - regex: '^/letterbook-catalog/bailian/([1-9][0-9]*)$'
-      target: 'https://dashscope.aliyuncs.com'
-      replace: '/api/v1/models?page_no=$1&page_size=100&capabilities=TG'

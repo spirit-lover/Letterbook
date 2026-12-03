@@ -8,18 +8,17 @@ permissions:
 jobs:
   build:
     runs-on: macos-15
-    timeout-minutes: 35
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
-      - uses: subosito/flutter-action@v2
+      - uses: actions/setup-node@v4
         with:
-          flutter-version: '3.38.9'
-          channel: stable
-          cache: true
-      - run: flutter pub get
-      - run: flutter analyze
-      - run: flutter test --dart-define=DEMO=true
-      - name: Build the Release app and wrap it for local device signing
+          node-version: '20'
+          cache: 'npm'
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test -- --runInBand
+      - name: Build Release React Native iOS app and wrap unsigned IPA
         run: bash tool/build-ios.sh
       - uses: actions/upload-artifact@v4
         with:

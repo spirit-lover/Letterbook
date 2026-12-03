@@ -1,0 +1,46 @@
+{
+  "expo": {
+    "name": "记得",
+    "slug": "letterbook",
+    "version": "3.0.0",
+    "orientation": "portrait",
+    "icon": "./assets/icon.png",
+    "userInterfaceStyle": "automatic",
+    "newArchEnabled": true,
+    "splash": {
+      "image": "./assets/splash-icon.png",
+      "resizeMode": "contain",
+      "backgroundColor": "#FFF8F6"
+    },
+    "ios": {
+      "supportsTablet": true,
+      "bundleIdentifier": "com.personalnotes.letterbook",
+      "buildNumber": "1",
+      "infoPlist": {
+        "NSPhotoLibraryUsageDescription": "用于选择聊天截图并识别提取对话气泡。",
+        "ITSAppUsesNonExemptEncryption": false
+      },
+      "config": {
+        "usesNonExemptEncryption": false
+      }
+    },
+    "web": {
+      "bundler": "metro",
+      "favicon": "./assets/favicon.png",
+      "name": "记得 · Letterbook",
+      "shortName": "记得",
+      "lang": "zh-CN",
+      "backgroundColor": "#FFF8F6"
+    },
+    "plugins": [
+      "expo-sqlite",
+      "expo-secure-store",
+      [
+        "expo-image-picker",
+        {
+          "photosPermission": "允许选择聊天截图以识别补录对话内容。"
+        }
+      ]
+    ]
+  }
+}
