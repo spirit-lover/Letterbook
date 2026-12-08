@@ -66,3 +66,26 @@ python tool/preview.py dist/web
 1. **编译**：在装有 Xcode、Node.js 20+ 和 CocoaPods 的 macOS 环境执行 `npm ci` 与 `bash tool/build-ios.sh`，生成 `build/ios/ipa/Letterbook-unsigned.ipa`。
 2. **远程构建**：仓库内置手动触发的 `.github/workflows/ios.yml`（**Build iPhone IPA**），构建完成后下载未签名 IPA 工件。
 3. **本机签名**：在 Windows 使用支持个人 Apple 账户的签名工具（如 IPAForge）签名并安装到自己的 iPhone。
+
+## 通过 Cloudflare Tunnel 接入本地 `gemini-web2api-go`
+
+由于《记得 · Letterbook》强制校验模型接口必须为公网纯 HTTPS 地址（同时满足 iOS ATS 与本机同源代理安全限制），可通过 **Cloudflare Tunnel** 将本地 `http://127.0.0.1:8083` 暴露为公网 HTTPS 接口，供本地 Web 端与 iPhone 真机使用：
+
+1. **确保 Docker Desktop 已运行**（Quick Tunnel 默认以 Docker 常驻容器 `gemini-tunnel` 启动，无需额外安装 `cloudflared`，且不依赖终端窗口或会话）。
+2. **启动隧道（默认免费 Quick Tunnel，无需账号和域名）**：
+   ```powershell
+   npm run tunnel:gemini
+   ```
+   - 脚本会自动检测 `gemini-web2api` 容器所在 Docker 网络并直连，以 `--restart unless-stopped` 后台常驻运行，并打印公网地址，例如 `https://<随机子域名>.trycloudflare.com/v1`。
+   - 隧道已运行时再次执行 `npm run tunnel:gemini` 会直接复用并打印当前地址；如需重建更换地址可加 `-Restart`，停止容器可加 `-Stop`：
+     ```powershell
+     powershell -ExecutionPolicy Bypass -File tool/start-gemini-tunnel.ps1 -Restart
+     powershell -ExecutionPolicy Bypass -File tool/start-gemini-tunnel.ps1 -Stop
+     ```
+3. **可选：升级为固定域名（Named Tunnel）**：
+   - 若你拥有托管在 Cloudflare DNS 的自有域名，请安装 `cloudflared`（`winget install --id Cloudflare.cloudflared`），在 Cloudflare Zero Trust Dashboard → **Networks → Tunnels** 创建 `Cloudflared` 隧道并绑定 Public Hostname 指向 `http://127.0.0.1:8083`。
+   - 复制 `.env.tunnel.example` 为 `.env.tunnel`（已加入 `.gitignore`，不会提交到仓库），填入 `GEMINI_PUBLIC_HOSTNAME` 与 `CLOUDFLARE_TUNNEL_TOKEN`，再次运行 `npm run tunnel:gemini` 即自动切换为永久固定域名模式。
+4. **在 Letterbook 中配置**：
+   - 打开「设置」→ 选择 **自定义 HTTPS 兼容接口**。
+   - 接口基础地址填写终端打印的 `https://<隧道域名>/v1`。
+   - API Key 填写你在本地 `gemini-web2api-go` 中设置的鉴权密钥（公网暴露时请务必开启强 API Key 保护）。
