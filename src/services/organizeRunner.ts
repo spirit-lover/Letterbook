@@ -3,14 +3,28 @@ import {
   ChatMessage,
   ExtractedFactProposal,
   OrganizeCheckpoint,
-  ProfileSectionKey,
 } from '@/domain/types';
 import { uid } from '@/domain/utils';
-import { AiService } from './aiService';
+import {
+  AiService,
+  ExistingMemoryCatalogItem,
+  RateLimitError,
+} from './aiService';
+
+const CONTEXT_BRIDGE_MAX_GAP_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * 延迟指定毫秒（用于 HTTP 429 限流退避）。
+ */
+function sleepMs(ms: number): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 
 /**
  * 本机持久化检查点驱动的分幕提炼引擎（`OrganizeRunner`）：
- * 支持任意兼容大模型、小并发窗口加速、随时安全暂停、重启恢复与失败幕单独重试。
+ * 默认串行逐幕推进（每幕实时读取最新档案目录并附带前幕只读衔接上下文），
+ * 支持随时安全暂停、重启恢复、HTTP 429 退避重试与失败幕单独重试。
  */
 export class OrganizeRunner {
   constructor(
@@ -80,19 +94,78 @@ export class OrganizeRunner {
       .filter((m): m is ChatMessage => Boolean(m));
   }
 
-  private existingSlotDigest(personId: string): Array<{
-    section: ProfileSectionKey;
-    slot: string;
-    summary: string;
-  }> {
+  /**
+   * 构造当前人物最新已保存档案目录，供 AI 全权决定 `save / append / update / pending`。
+   */
+  private existingMemoryCatalog(personId: string): ExistingMemoryCatalogItem[] {
     return this.journal
       .getMemories(personId)
       .filter((f) => f.status === 'saved' && f.section !== 'shares')
       .map((f) => ({
+        id: f.id,
         section: f.section,
         slot: f.slot,
         summary: f.summary,
+        ...(f.locked ? { locked: true } : {}),
+        ...(f.startedOn ? { startedOn: f.startedOn } : {}),
       }));
+  }
+
+  /**
+   * 提取上一幕末尾最多 3 条消息作为跨幕只读衔接上下文；若与当前幕时间间隔超过 24 小时则不附带，避免无关噪音。
+   */
+  private resolvePriorContext(
+    personId: string,
+    groups: ReadonlyArray<ReadonlyArray<string>>,
+    sceneIndex: number,
+    currentMessages: ReadonlyArray<ChatMessage>,
+  ): ChatMessage[] {
+    if (sceneIndex <= 0 || currentMessages.length === 0) return [];
+    const prevMessages = this.resolveSceneMessages(
+      personId,
+      groups[sceneIndex - 1] ?? [],
+    );
+    if (prevMessages.length === 0) return [];
+
+    const prevLast = prevMessages[prevMessages.length - 1];
+    const currFirst = currentMessages[0];
+    const prevMs = prevLast.time ? Date.parse(prevLast.time) : Number.NaN;
+    const currMs = currFirst.time ? Date.parse(currFirst.time) : Number.NaN;
+    if (
+      !Number.isNaN(prevMs) &&
+      !Number.isNaN(currMs) &&
+      Math.abs(currMs - prevMs) > CONTEXT_BRIDGE_MAX_GAP_MS
+    ) {
+      return [];
+    }
+    return prevMessages.slice(-3);
+  }
+
+  /**
+   * 带 HTTP 429 指数退避重试的单幕提炼执行封装。
+   */
+  private async extractWithRateLimitBackoff(
+    messages: ReadonlyArray<ChatMessage>,
+    catalog: ReadonlyArray<ExistingMemoryCatalogItem>,
+    contextMessages: ReadonlyArray<ChatMessage>,
+    retryBaseDelayMs: number,
+  ): Promise<ExtractedFactProposal[]> {
+    const delays = [retryBaseDelayMs, retryBaseDelayMs * 2.5];
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.ai.extractResilientScene(
+          messages,
+          catalog,
+          contextMessages,
+        );
+      } catch (err) {
+        if (err instanceof RateLimitError && attempt < delays.length) {
+          await sleepMs(delays[attempt]);
+          continue;
+        }
+        throw err;
+      }
+    }
   }
 
   /**
@@ -101,6 +174,7 @@ export class OrganizeRunner {
   async advance(options?: {
     concurrency?: number;
     isCancelled?: () => boolean;
+    rateLimitRetryDelayMs?: number;
   }): Promise<void> {
     let job = this.journal.organizeCheckpoint;
     if (!job || job.phase !== 'running') return;
@@ -117,7 +191,9 @@ export class OrganizeRunner {
       if (!doneSet.has(i)) pendingIndices.push(i);
     }
 
-    const step = Math.max(1, options?.concurrency ?? 2);
+    // 默认串行逐幕执行，确保每一幕都能看到上一幕最新落盘的档案目录以精准 append/update。
+    const step = Math.max(1, options?.concurrency ?? 1);
+    const retryBaseDelayMs = options?.rateLimitRetryDelayMs ?? 2000;
 
     for (let offset = 0; offset < pendingIndices.length; offset += step) {
       const latestJob = this.journal.organizeCheckpoint;
@@ -132,9 +208,8 @@ export class OrganizeRunner {
       job = latestJob;
 
       const sliceIndices = pendingIndices.slice(offset, offset + step);
-      const digest = this.existingSlotDigest(personId);
+      const catalog = this.existingMemoryCatalog(personId);
 
-      // 小并发窗口并行请求模型，但后续严格按 sliceIndices 升序串行入账，保证前后说法演进顺序确定性。
       const outcomes = await Promise.all(
         sliceIndices.map(async (sceneIndex) => {
           const messages = this.resolveSceneMessages(
@@ -149,8 +224,19 @@ export class OrganizeRunner {
               error: undefined as string | undefined,
             };
           }
+          const contextMessages = this.resolvePriorContext(
+            personId,
+            groups,
+            sceneIndex,
+            messages,
+          );
           try {
-            const facts = await this.ai.extractResilientScene(messages, digest);
+            const facts = await this.extractWithRateLimitBackoff(
+              messages,
+              catalog,
+              contextMessages,
+              retryBaseDelayMs,
+            );
             return {
               sceneIndex,
               messages,
@@ -204,8 +290,12 @@ export class OrganizeRunner {
         job = this.journal.organizeCheckpoint ?? nextCheckpoint;
       }
 
-      // 若整批请求全部报错（如 API Key 失效或断网），提前中止后续循环防止无效刷错。
-      if (outcomes.every((o) => Boolean(o.error))) {
+      // 若整批请求全部报错且多于 1 幕连续报错（如 API Key 失效或断网），提前中止防止无效刷错；
+      // 单幕串行时允许跳过偶发单幕失败，但连续 2 幕报错则中止。
+      if (
+        (step > 1 && outcomes.every((o) => Boolean(o.error))) ||
+        (step === 1 && failedSet.size >= 2 && outcomes[0]?.error)
+      ) {
         break;
       }
     }

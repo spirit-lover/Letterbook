@@ -2,7 +2,6 @@ import { createHash } from 'crypto';
 import {
   buildSceneWindows,
   createManualMessage,
-  isNoiseForExtraction,
   parseExportFile,
   resolveConversationMessages,
 } from '@/domain/importers';
@@ -277,7 +276,7 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
     expect(rows[1].speaker).toBe('我');
   });
 
-  test('本地噪音预筛与 90 分钟时间窗分幕：跳过纯表情寒暄幕，且不包含睡了/没睡定制拦截', () => {
+  test('纯物理 90 分钟时间窗分幕：保留占位符与短应答供 AI 完整理解上下文，仅按时间间隔与体积切幕', () => {
     const raw = [
       createManualMessage('微信', '她', '[表情]', { time: '2026-11-01T08:00:00Z' }),
       createManualMessage('微信', '我', '[图片]', { time: '2026-11-01T08:01:00Z' }),
@@ -290,16 +289,10 @@ describe('多平台历史聊天导入与 90 分钟时间窗分幕引擎', () => 
       createManualMessage('微信', '她', '我没睡', { time: '2026-12-02T15:00:00Z' }),
     ];
 
-    expect(isNoiseForExtraction(raw[0])).toBe(true);
-    expect(isNoiseForExtraction(raw[2])).toBe(true);
-    expect(isNoiseForExtraction(raw[3])).toBe(false);
-    // 验证已移除“睡了/没睡”瞬时动态拦截逻辑
-    expect(isNoiseForExtraction(raw[5])).toBe(false);
-    expect(isNoiseForExtraction(raw[6])).toBe(false);
-
     const scenes = buildSceneWindows(raw);
-    expect(scenes).toHaveLength(3);
-    expect(scenes[0].map((m) => m.text)).toEqual([
+    expect(scenes).toHaveLength(4);
+    expect(scenes[0].map((m) => m.text)).toEqual(['[表情]', '[图片]', '哈哈哈']);
+    expect(scenes[1].map((m) => m.text)).toEqual([
       '[语音 6秒] 我乳糖不耐受，不能喝牛奶',
       '好的',
     ]);

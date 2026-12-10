@@ -21,9 +21,16 @@ import {
   SoftCard,
   SoftTextField,
 } from '@/components/ui/Primitives';
+import {
+  composeDateSummary,
+  DatePickerField,
+  getZodiacSign,
+  splitDateAndNote,
+} from '@/components/ui/DatePickerField';
 import { ActionSheetModal, ConfirmModal, NoticeModal } from '@/components/ui/FeedbackModals';
 import { useJournalStore } from '@/data/journalStore';
 import { useStealthStore } from '@/data/stealthStore';
+import { compareEvidence } from '@/domain/memoryExecutor';
 import { EXTRACTABLE_SECTION_KEYS, getSectionDef } from '@/domain/sections';
 import { ChatMessage, ProfileSectionKey } from '@/domain/types';
 import { formatDateTimeLabel } from '@/domain/utils';
@@ -85,14 +92,14 @@ export function MemoryDetailScreen({
     [engine, personId, memoryId, revision],
   );
 
+  // 仅展示当前最新内容关联的聊天原话，并按发言时间倒序（最新记录置顶），避免历史旧原话掩盖最新内容溯源。
   const sourceMessages = useMemo(() => {
     if (!engine || !memory) return [];
-    const ids = Array.from(
-      new Set([...memory.sources, ...(memory.eventSources ?? [])]),
-    );
+    const ids = Array.from(new Set(memory.sources));
     return ids
       .map((id) => engine.getMessage(personId, id))
-      .filter((m): m is ChatMessage => Boolean(m));
+      .filter((m): m is ChatMessage => Boolean(m))
+      .sort((a, b) => compareEvidence(b, a));
   }, [engine, personId, memory, revision]);
 
   if (!engine || !memory) {
@@ -180,7 +187,7 @@ export function MemoryDetailScreen({
         {sourceMessages.length === 0 ? (
           <SoftCard>
             <Text style={[typography.body, { color: colors.inkMuted }]}>
-              此条为手写录入记录，未关联具体聊天原话。
+              此条为手写或手动更新记录，未关联最新聊天原话。
             </Text>
           </SoftCard>
         ) : (
@@ -291,25 +298,61 @@ export function EditMemoryScreen({
   const engine = useJournalStore((s) => s.engine);
 
   const existing = memoryId ? engine?.getMemory(personId, memoryId) : undefined;
-  const [section, setSection] = useState<ProfileSectionKey>(
-    existing?.section ?? initialSection ?? 'profile',
-  );
+  const initialSec: ProfileSectionKey =
+    existing?.section ?? initialSection ?? 'profile';
+  const initialDateParts =
+    initialSec === 'dates' && existing?.summary
+      ? splitDateAndNote(existing.summary)
+      : { dateValue: '', note: '' };
+
+  const [section, setSection] = useState<ProfileSectionKey>(initialSec);
   const [slot, setSlot] = useState(existing?.slot ?? '');
-  const [summary, setSummary] = useState(existing?.summary ?? '');
+  const [summary, setSummary] = useState(
+    initialSec === 'dates' ? initialDateParts.note : (existing?.summary ?? ''),
+  );
+  const [selectedDate, setSelectedDate] = useState(initialDateParts.dateValue);
   const [startedOn, setStartedOn] = useState(existing?.startedOn ?? '');
   const [pickingSection, setPickingSection] = useState(false);
   const [errMsg, setErrMsg] = useState<string | null>(null);
 
   if (!engine) return null;
   const secDef = getSectionDef(section);
+  const isBirthdaySlot = section === 'profile' && slot.includes('生日');
 
+  /**
+   * 切换板块时同步在 `dates` 专用日期态与通用文本态之间无损转换。
+   */
+  const handleChangeSection = (nextSection: ProfileSectionKey) => {
+    if (nextSection === section) return;
+    if (section === 'dates' && nextSection !== 'dates') {
+      setSummary(composeDateSummary(selectedDate, summary));
+      setSelectedDate('');
+    } else if (section !== 'dates' && nextSection === 'dates') {
+      const parsed = splitDateAndNote(summary);
+      setSelectedDate(parsed.dateValue);
+      setSummary(parsed.note);
+    }
+    setSection(nextSection);
+  };
+
+  /**
+   * 校验并保存档案条目：日期类板块统一由日期选择器产出日期值，禁止手输日期。
+   */
   const handleSave = async () => {
     try {
+      const finalSummary =
+        section === 'dates'
+          ? composeDateSummary(selectedDate, summary)
+          : summary;
+      if (section === 'dates' && !selectedDate.trim()) {
+        setErrMsg('请先点击选择日期。');
+        return;
+      }
       await engine.upsertMemory(personId, {
         id: memoryId,
         section,
         slot,
-        summary,
+        summary: finalSummary,
         startedOn: section === 'health' ? startedOn.trim() : undefined,
       });
       navigation.goBack();
@@ -397,12 +440,61 @@ export function EditMemoryScreen({
                 { color: colors.inkSecondary, marginBottom: spacing.xs },
               ]}
             >
-              开始日期（选填，格式 YYYY-MM-DD）
+              开始日期（选填）
             </Text>
-            <SoftTextField
+            <DatePickerField
               value={startedOn}
-              onChangeText={setStartedOn}
-              placeholder="例如：2026-11-28"
+              placeholder="点击选择开始日期"
+              modalTitle="选择开始日期"
+              onChange={(next) => setStartedOn(next)}
+            />
+          </View>
+        ) : null}
+
+        {section === 'dates' ? (
+          <View style={{ marginTop: spacing.lg }}>
+            <Text
+              style={[
+                typography.caption,
+                { color: colors.inkSecondary, marginBottom: spacing.xs },
+              ]}
+            >
+              选择日期
+            </Text>
+            <DatePickerField
+              value={selectedDate}
+              placeholder="点击选择重要日子或纪念日"
+              modalTitle="选择重要日期"
+              allowMonthDayToggle
+              onChange={(next) => setSelectedDate(next)}
+            />
+          </View>
+        ) : null}
+
+        {isBirthdaySlot ? (
+          <View style={{ marginTop: spacing.lg }}>
+            <Text
+              style={[
+                typography.caption,
+                { color: colors.inkSecondary, marginBottom: spacing.xs },
+              ]}
+            >
+              选择生日日期（自动匹配星座）
+            </Text>
+            <DatePickerField
+              value={splitDateAndNote(summary).dateValue}
+              placeholder="点击选择生日"
+              modalTitle="选择生日日期"
+              allowMonthDayToggle
+              defaultMode="month-day"
+              onChange={(next, parts) => {
+                if (!next) {
+                  setSummary('');
+                  return;
+                }
+                const zodiac = parts ? getZodiacSign(parts.month, parts.day) : '';
+                setSummary(zodiac ? `${next} · ${zodiac}` : next);
+              }}
             />
           </View>
         ) : null}
@@ -414,14 +506,18 @@ export function EditMemoryScreen({
               { color: colors.inkSecondary, marginBottom: spacing.xs },
             ]}
           >
-            具体内容
+            {section === 'dates' ? '补充说明（选填）' : '具体内容'}
           </Text>
           <SoftTextField
             value={summary}
             onChangeText={setSummary}
-            placeholder="写下她的喜好、尺码、绝对不能碰的雷点或想一起完成的事…"
+            placeholder={
+              section === 'dates'
+                ? '例如：第一次牵手、每年一起吃蛋糕…'
+                : '写下她的喜好、尺码、绝对不能碰的雷点或想一起完成的事…'
+            }
             multiline
-            minLines={4}
+            minLines={section === 'dates' ? 2 : 4}
           />
         </View>
 
@@ -448,7 +544,7 @@ export function EditMemoryScreen({
         onClose={() => setPickingSection(false)}
         onSelect={(key) => {
           setPickingSection(false);
-          setSection(key as ProfileSectionKey);
+          handleChangeSection(key as ProfileSectionKey);
         }}
       />
 

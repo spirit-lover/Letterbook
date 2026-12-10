@@ -48,15 +48,23 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
     ).toBe(true);
   });
 
-  test('提取请求使用 m1 短编号脱敏不泄露本地内部消息 ID，且返回后精确还原证据映射', async () => {
+  test('Gemini 提炼请求自动启用 json_schema、使用 m1/e1/c1 短编号脱敏并精确还原主键', async () => {
+    const prevContext = createManualMessage('微信', '我', '你平时爱喝什么奶茶？', {
+      time: '2026-11-01T07:55:00Z',
+    });
     const msg = createManualMessage('微信', '她', '我喜欢喝桂花乌龙。', {
       time: '2026-11-01T08:00:00Z',
     });
 
     const mockFetch: typeof fetch = async (_url, init) => {
       const bodyStr = String(init?.body ?? '');
+      const parsedBody = JSON.parse(bodyStr);
+      expect(parsedBody.response_format?.type).toBe('json_schema');
       expect(bodyStr).not.toContain(msg.id);
+      expect(bodyStr).not.toContain('mem-existing-1');
       expect(bodyStr).toContain('m1');
+      expect(bodyStr).toContain('e1');
+      expect(bodyStr).toContain('c1');
       return makeJsonResponse({
         choices: [
           {
@@ -65,17 +73,16 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
                 facts: [
                   {
                     source: 'm1',
+                    action: 'append',
+                    targetRef: 'e1',
+                    suggestedAction: 'append',
                     section: 'likes',
                     slot: '奶茶',
-                    summary: '桂花乌龙',
+                    summary: '茉莉奶绿，桂花乌龙',
                     about: 'her',
-                    clear: true,
                     kind: 'fact',
-                    meaning: '桂花乌龙',
-                    mergeMode: 'auto',
-                    episode: 'unspecified',
-                    continuesSource: '',
                     startedOn: '',
+                    reason: '她亲口补充喜欢的奶茶口味',
                   },
                 ],
               }),
@@ -87,28 +94,34 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
 
     const ai = new AiService(
       {
-        provider: 'openai',
-        base: 'https://api.openai.com/v1',
-        model: 'gpt-4.1-mini',
-        apiKey: 'sk-test',
+        provider: 'google',
+        base: 'https://generativelanguage.googleapis.com/v1beta/openai',
+        model: 'gemini-4-hydrogen',
+        apiKey: 'gm-test',
       },
       mockFetch,
     );
 
-    const facts = await ai.extractSingleSlice([msg]);
+    const facts = await ai.extractSingleSlice(
+      [msg],
+      [{ id: 'mem-existing-1', section: 'likes', slot: '奶茶', summary: '茉莉奶绿' }],
+      [prevContext],
+    );
     expect(facts).toHaveLength(1);
     expect(facts[0].source).toBe(msg.id);
+    expect(facts[0].action).toBe('append');
+    expect(facts[0].targetId).toBe('mem-existing-1');
     expect(facts[0].section).toBe('likes');
     expect(facts[0].about).toBe('her');
   });
 
-  test('断点续传分幕引擎：支持 DeepSeek、中途暂停、冷启动恢复、失败幕单独重试与同槽位聚合', async () => {
+  test('断点续传分幕引擎：支持串行目录协同、429 退避重试、中途暂停、冷启动恢复与失败幕单独重试', async () => {
     const sharedStorage = createMemoryStorageBackend();
     let journal = await JournalEngine.open(sharedStorage);
     const person = await journal.addPerson('小禾');
     const who = person.id;
 
-    // 构造间隔 2 小时的 4 幕对话（夹杂表情噪音）
+    // 构造间隔 2 小时的 4 幕对话（包含占位符，全部保留给 AI）
     const msgs = [];
     for (let s = 0; s < 4; s++) {
       msgs.push(
@@ -124,25 +137,32 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
 
     const scenes = buildSceneWindows(journal.getUnorganizedMessages(who));
     expect(scenes).toHaveLength(4);
+    expect(scenes[0]).toHaveLength(2);
 
     await OrganizeRunner.start(journal, who, scenes, {
-      base: 'https://api.deepseek.com',
-      model: 'deepseek-chat',
+      base: 'https://generativelanguage.googleapis.com/v1beta/openai',
+      model: 'gemini-4-hydrogen',
     });
 
-    // 第 1 轮：处理完第 0 幕后立即取消模拟暂停
+    // 第 1 轮：先遇到一次 429 限流并自动退避重试成功，处理完第 0 幕后取消模拟暂停
     let round1Calls = 0;
     const runner1 = new OrganizeRunner(
       journal,
       new AiService(
         {
-          provider: 'deepseek',
-          base: 'https://api.deepseek.com',
-          model: 'deepseek-chat',
-          apiKey: 'ds-key',
+          provider: 'google',
+          base: 'https://generativelanguage.googleapis.com/v1beta/openai',
+          model: 'gemini-4-hydrogen',
+          apiKey: 'gm-key',
         },
         async () => {
           round1Calls += 1;
+          if (round1Calls === 1) {
+            return makeJsonResponse(
+              { error: { code: 'rate_limit_exceeded', message: 'Too Many Requests' } },
+              429,
+            );
+          }
           return makeJsonResponse({
             choices: [
               {
@@ -150,13 +170,17 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
                   content: JSON.stringify({
                     facts: [
                       {
-                        source: 'm1',
+                        source: 'm2',
+                        action: 'save',
+                        targetRef: '',
+                        suggestedAction: '',
                         section: 'likes',
                         slot: '花',
                         summary: '品种 0',
-                        mergeMode: 'append',
                         about: 'her',
-                        clear: true,
+                        kind: 'fact',
+                        startedOn: '',
+                        reason: '她自述喜欢的花品种',
                       },
                     ],
                   }),
@@ -169,11 +193,13 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
     );
     await runner1.advance({
       concurrency: 1,
-      isCancelled: () => round1Calls >= 1,
+      rateLimitRetryDelayMs: 0,
+      isCancelled: () => round1Calls >= 2,
     });
+    expect(round1Calls).toBe(2);
     expect(journal.organizeCheckpoint?.done).toEqual([0]);
 
-    // 模拟冷启动重开存储后端，第 2 幕模拟一次 HTTP 503 网络错误
+    // 模拟冷启动重开存储后端，第 2 幕模拟一次 HTTP 503 网络错误；验证每幕能看到上一幕最新 existingMemories
     journal = await JournalEngine.open(sharedStorage);
     expect(journal.organizeCheckpoint?.done).toEqual([0]);
 
@@ -182,20 +208,22 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
       journal,
       new AiService(
         {
-          provider: 'deepseek',
-          base: 'https://api.deepseek.com',
-          model: 'deepseek-chat',
-          apiKey: 'ds-key',
+          provider: 'google',
+          base: 'https://generativelanguage.googleapis.com/v1beta/openai',
+          model: 'gemini-4-hydrogen',
+          apiKey: 'gm-key',
         },
         async (_url, init) => {
           round2Calls += 1;
           const reqBody = JSON.parse(String(init?.body ?? '{}'));
           const userPayload = JSON.parse(reqBody.messages[1].content);
-          const text: string = userPayload.messages[0].text;
+          const text: string = userPayload.messages[1].text;
           if (text.includes('品种 2')) {
             return makeJsonResponse({ error: { message: 'Unavailable' } }, 503);
           }
           const idx = text.slice(-1);
+          const existing = userPayload.existingMemories[0];
+          expect(existing.ref).toBe('e1');
           return makeJsonResponse({
             choices: [
               {
@@ -203,13 +231,17 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
                   content: JSON.stringify({
                     facts: [
                       {
-                        source: 'm1',
+                        source: 'm2',
+                        action: 'append',
+                        targetRef: 'e1',
+                        suggestedAction: 'append',
                         section: 'likes',
                         slot: '花',
-                        summary: `品种 ${idx}`,
-                        mergeMode: 'append',
+                        summary: `${existing.summary}，品种 ${idx}`,
                         about: 'her',
-                        clear: true,
+                        kind: 'fact',
+                        startedOn: '',
+                        reason: '追加她喜欢的花品种',
                       },
                     ],
                   }),
@@ -220,25 +252,28 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
         },
       ),
     );
-    await runner2.advance({ concurrency: 2 });
+    await runner2.advance({ concurrency: 1, rateLimitRetryDelayMs: 0 });
     expect(round2Calls).toBe(3);
     expect(journal.organizeCheckpoint?.phase).toBe('partial');
     expect(journal.organizeCheckpoint?.done).toEqual([0, 1, 3]);
     expect(journal.organizeCheckpoint?.failed).toEqual([2]);
 
-    // 第 3 轮：仅重试失败的第 2 幕，完成后验证 4 个花品种自动聚合在同一行
+    // 第 3 轮：仅重试失败的第 2 幕，完成后验证 4 个花品种已合并在同一条记录且未整理数清零
     let retryCalls = 0;
     const runner3 = new OrganizeRunner(
       journal,
       new AiService(
         {
-          provider: 'deepseek',
-          base: 'https://api.deepseek.com',
-          model: 'deepseek-chat',
-          apiKey: 'ds-key',
+          provider: 'google',
+          base: 'https://generativelanguage.googleapis.com/v1beta/openai',
+          model: 'gemini-4-hydrogen',
+          apiKey: 'gm-key',
         },
-        async () => {
+        async (_url, init) => {
           retryCalls += 1;
+          const reqBody = JSON.parse(String(init?.body ?? '{}'));
+          const userPayload = JSON.parse(reqBody.messages[1].content);
+          const existing = userPayload.existingMemories[0];
           return makeJsonResponse({
             choices: [
               {
@@ -246,13 +281,17 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
                   content: JSON.stringify({
                     facts: [
                       {
-                        source: 'm1',
+                        source: 'm2',
+                        action: 'append',
+                        targetRef: 'e1',
+                        suggestedAction: 'append',
                         section: 'likes',
                         slot: '花',
-                        summary: '品种 2',
-                        mergeMode: 'append',
+                        summary: `${existing.summary}，品种 2`,
                         about: 'her',
-                        clear: true,
+                        kind: 'fact',
+                        startedOn: '',
+                        reason: '补齐她喜欢的花品种',
                       },
                     ],
                   }),
@@ -264,9 +303,10 @@ describe('服务商共享密钥、AI 隐私短编号映射与断点续传分幕�
       ),
     );
     await OrganizeRunner.resume(journal);
-    await runner3.advance();
+    await runner3.advance({ rateLimitRetryDelayMs: 0 });
     expect(retryCalls).toBe(1);
     expect(journal.organizeCheckpoint?.phase).toBe('complete');
+    expect(journal.getUnorganizedMessages(who)).toHaveLength(0);
 
     const flowers = journal
       .getMemories(who)

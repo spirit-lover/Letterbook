@@ -23,7 +23,7 @@ import {
 } from '@/components/ui/Primitives';
 import { NoticeModal } from '@/components/ui/FeedbackModals';
 import { useJournalStore } from '@/data/journalStore';
-import { isHealthMemory, sameMemoryMatter } from '@/domain/memoryRules';
+import { isHealthMemory } from '@/domain/memoryExecutor';
 import { getSectionDef, isAggregatableSection } from '@/domain/sections';
 import { RootStackParamList } from '@/navigation/types';
 import { radii, spacing, typography, useAppTheme } from '@/theme/tokens';
@@ -198,7 +198,7 @@ export function PendingReviewScreen({
                       (o) =>
                         o.status === 'saved' &&
                         isHealthMemory(o) &&
-                        sameMemoryMatter(item, o),
+                        (item.targetId ? o.id === item.targetId : o.kind === item.kind),
                     )
                 : [];
               const firstMsg = item.sources[0]

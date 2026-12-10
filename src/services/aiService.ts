@@ -5,16 +5,15 @@ import {
   supportsDirectVision,
 } from '@/data/credentialStore';
 import { ProfileReplyDigest } from '@/domain/markdown';
-import { EPISODE_RELATIONS, MEMORY_KINDS, MERGE_MODES } from '@/domain/memoryRules';
+import { AI_MEMORY_ACTIONS, MEMORY_KINDS } from '@/domain/memoryExecutor';
 import { EXTRACTABLE_SECTION_KEYS, getSectionDef } from '@/domain/sections';
 import {
+  AiMemoryAction,
   ChatMessage,
-  EpisodeRelation,
   ExtractedFactProposal,
   MemoryAbout,
   MemoryEntry,
   MemoryKind,
-  MergeMode,
   ModelEndpointConfig,
   PlatformName,
   ProfileSectionKey,
@@ -61,6 +60,18 @@ export const REPLY_SCENES: Readonly<
 
 export type FetchLike = typeof fetch;
 
+/**
+ * 传入 AI 提炼请求的已有档案脱敏目录项（本地主键不发往模型，仅由 `e1, e2...` 短编号指代）。
+ */
+export interface ExistingMemoryCatalogItem {
+  readonly id: string;
+  readonly section: ProfileSectionKey;
+  readonly slot: string;
+  readonly summary: string;
+  readonly locked?: boolean;
+  readonly startedOn?: string;
+}
+
 class ContentLimitError extends Error {
   constructor(message: string) {
     super(message);
@@ -76,9 +87,26 @@ class ResponseTimeoutError extends Error {
 }
 
 /**
- * 将聊天原话压缩为剥离私密账号后的短编号片段（`m1`、`m2`…），防止向外部模型泄露微信号或内部数据库主键。
+ * 标记可退避重试的限流异常（HTTP 429）。
  */
-export function buildAnonymizedExcerpts(selected: ReadonlyArray<ChatMessage>): Array<{
+export class RateLimitError extends Error {
+  constructor(message = '请求频率达到上限，请稍后重试。') {
+    super(message);
+    this.name = 'RateLimitError';
+  }
+}
+
+/**
+ * 将聊天原话压缩为剥离私密账号后的短编号片段（`m1`、`m2`…），防止向外部模型泄露微信号或内部数据库主键。
+ * 支持传入额外映射表（如前幕只读上下文 `c1`…），确保跨幕引用回复也能准确串联。
+ */
+export function buildAnonymizedExcerpts(
+  selected: ReadonlyArray<ChatMessage>,
+  options?: {
+    prefix?: string;
+    externalIdMap?: ReadonlyMap<string, string>;
+  },
+): Array<{
   source: string;
   speaker: Speaker;
   text: string;
@@ -86,9 +114,10 @@ export function buildAnonymizedExcerpts(selected: ReadonlyArray<ChatMessage>): A
   sharedTitle?: string;
   replyTo?: string;
 }> {
-  const idMap = new Map<string, string>();
+  const prefix = options?.prefix ?? 'm';
+  const idMap = new Map<string, string>(options?.externalIdMap ?? []);
   selected.forEach((m, idx) => {
-    idMap.set(m.id, `m${idx + 1}`);
+    idMap.set(m.id, `${prefix}${idx + 1}`);
   });
 
   return selected.map((m) => ({
@@ -317,31 +346,59 @@ export class AiService {
   }
 
   /**
-   * 构造单幕聊天记录档案提炼请求体（公开以便单元测试断言隐私短编号与 Schema 完整性）。
+   * 构造单幕聊天记录 AI 全权决策提炼请求体：
+   * - 将本幕消息脱敏为 `m1..mN`，可选附带前幕末尾最多 3 条只读上下文 `c1..c3` 供消歧指代；
+   * - 将当前人物已有档案脱敏为 `e1..eK`，由 AI 直接决策每条结果执行 `save / append / update / pending`；
+   * - 要求输出微型思考位 `reason`，强迫模型在归属判定前核验跨句主语与受益人。
    */
   buildExtractionRequestBody(
     selected: ReadonlyArray<ChatMessage>,
-    existingDigest: ReadonlyArray<{
-      section: ProfileSectionKey;
-      slot: string;
-      summary: string;
-    }> = [],
+    existingMemories: ReadonlyArray<ExistingMemoryCatalogItem> = [],
+    contextMessages: ReadonlyArray<ChatMessage> = [],
   ): Record<string, unknown> {
-    const excerpts = buildAnonymizedExcerpts(selected);
+    const contextIdMap = new Map<string, string>();
+    const cappedContext = contextMessages.slice(-3);
+    cappedContext.forEach((m, idx) => {
+      contextIdMap.set(m.id, `c${idx + 1}`);
+    });
+    const contextExcerpts =
+      cappedContext.length > 0
+        ? buildAnonymizedExcerpts(cappedContext, { prefix: 'c' })
+        : [];
+    const excerpts = buildAnonymizedExcerpts(selected, {
+      prefix: 'm',
+      externalIdMap: contextIdMap,
+    });
+
+    // 限制已有档案目录体积（最多 150 条且裁剪超长摘要），避免长期积累撑爆上下文窗口。
+    const cappedExisting = existingMemories.slice(-150);
+    const existingCatalog = cappedExisting.map((item, idx) => ({
+      ref: `e${idx + 1}`,
+      section: item.section,
+      slot: item.slot,
+      summary:
+        item.summary.length > 80
+          ? `${item.summary.slice(0, 77)}…`
+          : item.summary,
+      ...(item.locked ? { locked: true } : {}),
+      ...(item.startedOn ? { startedOn: item.startedOn } : {}),
+    }));
+
     const sourceEnums = excerpts.map((e) => e.source);
+    const targetRefEnums = ['', ...existingCatalog.map((e) => e.ref)];
+
     const fields = {
       source: { type: 'string', enum: sourceEnums },
+      action: { type: 'string', enum: [...AI_MEMORY_ACTIONS] },
+      targetRef: { type: 'string', enum: targetRefEnums },
+      suggestedAction: { type: 'string', enum: ['', 'append', 'replace'] },
       section: { type: 'string', enum: [...EXTRACTABLE_SECTION_KEYS] },
       slot: { type: 'string' },
       summary: { type: 'string' },
-      about: { type: 'string', enum: ['her', 'us', 'me', 'other'] },
-      clear: { type: 'boolean' },
+      about: { type: 'string', enum: ['her', 'us'] },
       kind: { type: 'string', enum: [...MEMORY_KINDS] },
-      meaning: { type: 'string' },
-      mergeMode: { type: 'string', enum: [...MERGE_MODES] },
-      episode: { type: 'string', enum: [...EPISODE_RELATIONS] },
-      continuesSource: { type: 'string', enum: ['', ...sourceEnums] },
       startedOn: { type: 'string' },
+      reason: { type: 'string' },
     };
 
     const schema = {
@@ -362,34 +419,47 @@ export class AiService {
     };
 
     const instruction =
-      '你是恋爱人物档案整理师，负责从这幕真实聊天（每条消息有 speaker：“她”代表女朋友，“我”代表本人）中提炼值得长期记录到《女朋友档案》的信息，输出 {"facts":[...]}。\n' +
-      '【主体归属铁律（最高优先级）】：\n' +
-      '1. 这份档案的主角唯一是“她”（女朋友）！绝不是“我”的个人档案。\n' +
-      '2. 当 speaker=="我" 讲述“我”自己的个人情况（如我的姓名、年龄、老家、学校专业、工作、身高体重、我的饮食喜恶、我的家人朋友、我生病难受）时，属于男方自述（about="me"），严禁提取，直接跳过不输出！同理，她聊起“我”的个人背景或无关外人八卦（about="other"）也一律跳过不提取。\n' +
-      '3. profile / likes / dislikes / taboos / circle / health 六大板块 100% 专属于“她”（about 只能填 "her"；其中她的闺蜜、家人、宠物属于她的社交圈，在 circle 中也填 about="her"）：若由 speaker=="她" 亲口明确说出，填 about="her", clear=true；若由 speaker=="我" 在对话里复述或备忘“她”的属性（如“记一下你穿37码鞋”），填 about="her", clear=false 交由人工确认。\n' +
-      '4. speaker=="我" 的发言仅在涉及“我”对她的承诺与需改进的沟通习惯（todos）、哄她流程与吵架共识（guide）、两人的纪念日约定（dates）、想一起去实现的心愿（wishes）时才可提取，此时 about 填 "us"。\n' +
-      '【板块定义 section】：\n' +
-      '- profile（个人简介）：她的姓名、昵称、电话、住址、社交账号、性格、星座/MBTI、出生年月与属相、老家、身高体重、穿戴尺码（鞋码/戒圈/衣码）、手机型号、公司与职业、大学专业、会的技能、锁屏密码等客观背景。\n' +
-      '- likes（喜好）：她喜欢的花、食物、口味（如酸辣）、奶茶、星巴克、火锅蘸料、巧克力、颜色、游戏、明星、IP盲盒谷子等。\n' +
-      '- dislikes（不喜欢）：她不吃的食物（如香菜/鱼/姜/羊肉/苦瓜）、讨厌的气味、乳糖不耐受/过敏、反感的事物。\n' +
-      '- taboos（雷点）：她绝对不能碰的红线、忌讳词、忌讳动作及背后原因（如家暴动作、骗人、敏感词）。\n' +
-      '- todos（需要改进的点）：相处中“我”需要改进的沟通毛病（如发文字句末别加emoji、少胡思乱想、别拿开玩笑当借口）或“我”答应欠她的承诺。\n' +
-      '- guide（相处原则与哄人指南）：哄她的有效流程、吵架情绪处理原则（如先解决情绪再解决问题、等情绪稳定再复盘）。\n' +
-      '- dates（重要日子与纪念日）：她的生日、两人在一起纪念日及明确约定日期。\n' +
-      '- wishes（心愿单与想一起做的事）：她提过想去的地方（如露营/旅行）、想吃的餐厅、想要的礼物或共同计划。\n' +
-      '- circle（重要的人与社交圈）：她的闺蜜、发小、家人、同事、宠物及人物备注。\n' +
-      '- health（健康与经期记录）：她的经期、感冒、发烧、痛经、头痛等明确症状或疾病（kind 填 period/illness/symptom；累、困、饿等一般日常感受跳过不提取）。\n' +
-      '【字段规范】：\n' +
-      '1. slot 用简短稳定的左栏维度名（如“花”“奶茶”“食物”“欺骗敷衍”“闺蜜好友”“经期”）；同一维度多项喜好用 mergeMode="append" 追加聚合，推翻旧说法填 "replace"，常规填 "auto"。\n' +
-      '2. summary 写自然精炼的结论，不加发言日期前缀。meaning 写统一简短语义（如“不吃香菜”）。\n' +
-      '3. 不要把分享卡片标题当成个人表态；没有符合上述规则的信息时返回 {"facts":[]}。\n' +
-      '4. 健康事件明确新开始填 episode="new"，不同一次填 "separate"，同一次延续填 "continuing"（回指本批消息时在 continuesSource 填对应编号，否则填 ""），其他填 "unspecified"；startedOn 仅在原话明确指出开始日时填 YYYY-MM-DD，否则填 ""。';
+      '你是恋爱人物档案全权整理师。你将收到一段真实双人聊天（messages，每条有 speaker：“她”=女朋友，“我”=男方本人；如有 contextMessages 仅用于理解跨幕指代，严禁作为 source 提取），以及当前已存档案目录（existingMemories，编号 e1, e2...）。\n' +
+      '本地系统不做任何二次规则拦截，你必须结合整幕上下文全权做好筛选、归属核验与入档操作决策，输出 {"facts":[...]}。\n' +
+      '【一、跨句主语与受益人铁律（最高优先级，严禁只看 speaker 拍脑袋）】：\n' +
+      '1. 这份档案的唯一主角是“她”（女朋友），绝不是“我”的个人档案，也不是外人八卦。\n' +
+      '2. 严禁因为 speaker=="她" 就机械认为内容属于她！必须通读前后文判断真实主语与受益人：\n' +
+      '   - 典型反例：她发了一段快递地址/取件码（如“XX小区快递柜 取件码 02-52044”），紧接着说“记得去拿”，男方回复“怎么还有/别买了”——这明显是她给男方买的快递，收货点属于男方，且取件码是一次性物流通知，必须直接跳过不提取！\n' +
+      '   - 同样，她帮男方点外卖、询问/复述男方的地址/尺码/饮食/工作/家人，或男方自述自己的背景/喜恶/生病，全部跳过不输出！\n' +
+      '3. profile / likes / dislikes / taboos / circle / health 六大板块 100% 专属于“她”（about 填 "her"）；dates / todos / wishes / guide 四大板块属于双方关系共创（about 填 "us"）。\n' +
+      '【二、必须跳过的噪音与一次性事务（宁缺毋滥）】：\n' +
+      '- 快递取件码、驿站/快递柜通知、单次外卖定位、临时聚会集合点、验证码、转账单号等一次性事务信息；\n' +
+      '- 纯表情/图片/语音占位符、纯寒暄应答（嗯/好的/晚安/早安/在吗/哈哈）；\n' +
+      '- 一般日常感受（好累、好困、饿了、加班烦、睡了/没睡等）与单纯分享链接标题。\n' +
+      '【三、10 大板块定义（section）】：\n' +
+      '- profile：她的姓名、昵称、电话、常住地址（必须是她本人长期居住/收货地）、性格、星座/MBTI、出生年月、老家、身高体重、穿戴尺码、手机型号、职业、专业、技能、密码备忘。\n' +
+      '- likes：她喜欢的花、食物、口味、奶茶、饮品、颜色、游戏、明星、IP盲盒等。\n' +
+      '- dislikes：她不吃的食物（统一规范 slot，如香菜/鱼/姜/苦瓜等）、讨厌的气味、过敏/乳糖不耐受、反感的事物。\n' +
+      '- taboos：她绝对不能碰的红线、忌讳词、忌讳动作及原因。\n' +
+      '- todos：相处中“我”需改进的沟通毛病或“我”答应欠她的待兑现承诺。\n' +
+      '- guide：哄她的有效流程、吵架情绪处理共识与安全感细节。\n' +
+      '- dates：她的生日、两人在一起纪念日及重要约定日期（summary 尽量保留明确日期，如“2025-05-20 · 在一起纪念日”或“8月16日 · 她的生日”）。\n' +
+      '- wishes：她提过想去的地方、想吃的店、想要的礼物或两人共同心愿。\n' +
+      '- circle：她的闺蜜、发小、家人、同事、宠物及人物备注。\n' +
+      '- health：她的经期、感冒、发烧、痛经、头痛等明确症状或疾病（kind 填 period/illness/symptom；其余板块 kind 一律填 fact；startedOn 仅在原话明确指出开始日时填 YYYY-MM-DD，否则填 ""）。\n' +
+      '【四、全权操作指令（action）与已有档案协同】：\n' +
+      '先对照 existingMemories（e1..eK）判断该事实与已有档案的关系，然后给出明确 action：\n' +
+      '1. action="save"（targetRef="", suggestedAction=""）：全新、由她亲口明确说出（或双方明确共识）且与已有档案无冲突的长期事实，直接入档。\n' +
+      '2. action="append"（targetRef="eX", suggestedAction="append"）：对已有某条同类偏好/忌口/社交圈的并列新增（如已有“花：满天星和玫瑰”，新增“郁金香”），直接在 summary 中输出合并去重后的完整自然短语（如“满天星和玫瑰，郁金香”）。\n' +
+      '3. action="update"（targetRef="eX", suggestedAction=""）：对已有某条记录的同义补充/更清晰表述，或同一次经期/生病事件的后续延续说明，在 summary 中输出更新后的完整内容。\n' +
+      '4. action="pending"：以下情况必须放入待确认（而非直接 save）：\n' +
+      '   - 与 existingMemories 中某条 eX 存在新旧矛盾或偏好逆转（例如以前不吃香菜、现在吃香菜，或改了尺码/奶茶甜度），此时填 targetRef="eX", suggestedAction="replace"；\n' +
+      '   - 由 speaker=="我" 在聊天中口头复述/备忘她的个人属性（如“记下来你穿37码”）；\n' +
+      '   - 涉及高敏感低频信息（常住地址、电话、密码）或语境略有歧义、希望用户点一下确认的条目。\n' +
+      '【五、微型自检字段 reason】：\n' +
+      '每条输出必须在 reason 填写不超过 20 字的归属与操作理由（例如“她自述常喝奶茶，并列追加至 e2”）。若整幕无任何值得长期记录的信息，返回 {"facts":[]}。';
 
     return this.composeChatBody({
       instruction,
       payload: {
         sections: EXTRACTABLE_SECTION_KEYS,
-        ...(existingDigest.length > 0 ? { existingSlots: existingDigest } : {}),
+        ...(existingCatalog.length > 0 ? { existingMemories: existingCatalog } : {}),
+        ...(contextExcerpts.length > 0 ? { contextMessages: contextExcerpts } : {}),
         messages: excerpts,
       },
       responseSchema: schema,
@@ -398,26 +468,32 @@ export class AiService {
   }
 
   /**
-   * 提炼单幕消息并将临时短编号 `m1, m2...` 还原为本地稳定消息主键。
+   * 提炼单幕消息并将临时短编号 `m1..mN` / `e1..eK` 还原为本地稳定消息主键与档案主键。
    */
   async extractSingleSlice(
     selected: ReadonlyArray<ChatMessage>,
-    existingDigest: ReadonlyArray<{
-      section: ProfileSectionKey;
-      slot: string;
-      summary: string;
-    }> = [],
+    existingMemories: ReadonlyArray<ExistingMemoryCatalogItem> = [],
+    contextMessages: ReadonlyArray<ChatMessage> = [],
   ): Promise<ExtractedFactProposal[]> {
-    const body = this.buildExtractionRequestBody(selected, existingDigest);
+    const body = this.buildExtractionRequestBody(
+      selected,
+      existingMemories,
+      contextMessages,
+    );
     const answer = await this.postChatBody(body, 120_000, false);
     if (!Array.isArray(answer.facts)) {
       throw new Error('整理结果格式异常，本幕原话已保留供重试。');
     }
 
-    const excerpts = buildAnonymizedExcerpts(selected);
     const sourceLookup = new Map<string, ChatMessage>();
-    excerpts.forEach((ex, idx) => {
-      sourceLookup.set(ex.source, selected[idx]);
+    selected.forEach((msg, idx) => {
+      sourceLookup.set(`m${idx + 1}`, msg);
+    });
+
+    const cappedExisting = existingMemories.slice(-150);
+    const targetLookup = new Map<string, ExistingMemoryCatalogItem>();
+    cappedExisting.forEach((item, idx) => {
+      targetLookup.set(`e${idx + 1}`, item);
     });
 
     const out: ExtractedFactProposal[] = [];
@@ -433,43 +509,38 @@ export class AiService {
       const summary = str(p.summary).trim();
       if (!slot || !summary) continue;
 
-      const validAbout: MemoryAbout | undefined = ['her', 'us', 'me', 'other'].includes(
-        str(p.about),
-      )
-        ? (str(p.about) as MemoryAbout)
-        : undefined;
+      const rawAction = str(p.action) as AiMemoryAction;
+      const validAction: AiMemoryAction = AI_MEMORY_ACTIONS.includes(rawAction)
+        ? rawAction
+        : 'save';
+      const targetEntry = targetLookup.get(str(p.targetRef));
+      const rawSuggested = str(p.suggestedAction);
+      const validSuggested =
+        rawSuggested === 'append' || rawSuggested === 'replace'
+          ? rawSuggested
+          : undefined;
+      const validAbout: MemoryAbout | undefined =
+        p.about === 'her' || p.about === 'us' ? p.about : undefined;
       const validKind: MemoryKind = MEMORY_KINDS.includes(p.kind as MemoryKind)
         ? (p.kind as MemoryKind)
         : 'fact';
-      const isHealth =
-        validKind === 'period' ||
-        validKind === 'illness' ||
-        validKind === 'symptom';
-      const validEpisode: EpisodeRelation =
-        isHealth && EPISODE_RELATIONS.includes(p.episode as EpisodeRelation)
-          ? (p.episode as EpisodeRelation)
-          : 'unspecified';
+      const isHealth = validKind !== 'fact';
       const validStartedOn =
-        isHealth && isValidCalendarDate(p.startedOn) ? p.startedOn : '';
-      const validMerge: MergeMode = MERGE_MODES.includes(p.mergeMode as MergeMode)
-        ? (p.mergeMode as MergeMode)
-        : 'auto';
-      const contMsg = sourceLookup.get(str(p.continuesSource));
+        isHealth && isValidCalendarDate(p.startedOn) ? p.startedOn : undefined;
+      const reason = str(p.reason).trim();
 
       out.push({
         source: srcMsg.id,
-        quote: srcMsg.authored ?? srcMsg.text,
+        action: validAction,
+        ...(targetEntry ? { targetId: targetEntry.id } : {}),
+        ...(validSuggested ? { suggestedAction: validSuggested } : {}),
         section: isHealth ? 'health' : (p.section as ProfileSectionKey),
         slot,
         summary,
         ...(validAbout ? { about: validAbout } : {}),
-        clear: p.clear === true,
         kind: validKind,
-        meaning: str(p.meaning).trim() || summary,
-        mergeMode: validMerge,
-        episode: validEpisode,
-        ...(contMsg ? { continuesSource: contMsg.id } : {}),
-        startedOn: validStartedOn,
+        ...(validStartedOn ? { startedOn: validStartedOn } : {}),
+        ...(reason ? { reason } : {}),
       });
     }
     return out;
@@ -480,11 +551,8 @@ export class AiService {
    */
   async extractResilientScene(
     sceneMessages: ReadonlyArray<ChatMessage>,
-    existingDigest: ReadonlyArray<{
-      section: ProfileSectionKey;
-      slot: string;
-      summary: string;
-    }> = [],
+    existingMemories: ReadonlyArray<ExistingMemoryCatalogItem> = [],
+    contextMessages: ReadonlyArray<ChatMessage> = [],
   ): Promise<ExtractedFactProposal[]> {
     let maxCount = Math.min(50, sceneMessages.length);
     if (maxCount < 1) return [];
@@ -494,8 +562,17 @@ export class AiService {
     while (start < sceneMessages.length) {
       const end = Math.min(sceneMessages.length, start + maxCount);
       const slice = sceneMessages.slice(start, end);
+      // 首片使用上一幕只读上下文；幕内切分后的后续片使用本幕前 3 条作为衔接上下文。
+      const sliceContext =
+        start === 0
+          ? contextMessages
+          : sceneMessages.slice(Math.max(0, start - 3), start);
       try {
-        const facts = await this.extractSingleSlice(slice, existingDigest);
+        const facts = await this.extractSingleSlice(
+          slice,
+          existingMemories,
+          sliceContext,
+        );
         collected.push(...facts);
         start = end;
       } catch (err) {
@@ -511,6 +588,42 @@ export class AiService {
       }
     }
     return collected;
+  }
+
+  /**
+   * 为「恋爱小报」按需生成一段温暖、有画面感的手帐寄语（仅传入脱敏统计数字与标签，不泄露原始私密聊天）。
+   */
+  async generateLoveReportSummary(params: {
+    personName: string;
+    rangeLabel: string;
+    totalMessages: number;
+    activeDays: number;
+    herRatioPercent: number;
+    peakPeriodLabel: string;
+    savedMemoriesCount: number;
+    completedWishesCount: number;
+    sampleLikes: ReadonlyArray<string>;
+  }): Promise<string> {
+    const schema = {
+      type: 'object',
+      properties: {
+        note: { type: 'string' },
+      },
+      required: ['note'],
+      additionalProperties: false,
+    };
+
+    const answer = await this.sendStructuredChat({
+      instruction:
+        '你是私人恋爱手帐的温柔记录者。根据提供的阶段互动统计，替用户写一段 60～100 字的中文手帐寄语，语气自然细腻、有陪伴感，不油腻不夸张，像写给自己的小日记。返回 {"note":"寄语正文"}。',
+      payload: params,
+      responseSchema: schema,
+      deadlineMs: 45_000,
+    });
+
+    const note = str(answer.note).trim();
+    if (!note) throw new Error('未能生成阶段寄语，请稍后重试。');
+    return note;
   }
 
   /**
@@ -629,12 +742,21 @@ export class AiService {
   }): Record<string, unknown> {
     const endpoint = new URL(buildChatCompletionsUrl(this.config.base));
     const modelName = this.config.model.trim();
+    const provider =
+      this.config.provider ?? inferProviderFromBase(this.config.base);
+    const isGemini =
+      provider === 'google' ||
+      endpoint.hostname.includes('googleapis.com') ||
+      /gemini/i.test(modelName);
     const strictOpenAi =
       Boolean(params.responseSchema) &&
       endpoint.hostname === 'api.openai.com' &&
       /^(?:gpt-4\.1|gpt-4o|gpt-5|o1|o3|o4)/.test(modelName);
+    // 为 Gemini 原生与 OpenAI 兼容层统一启用 json_schema 结构化输出，显著提升轻量模型字段规范度。
+    const useStrictJsonSchema =
+      Boolean(params.responseSchema) && (strictOpenAi || isGemini);
     const useJsonObject =
-      !strictOpenAi &&
+      !useStrictJsonSchema &&
       params.screenshotsBase64.length === 0 &&
       (endpoint.hostname.includes('deepseek.com') ||
         endpoint.hostname.includes('aliyuncs.com'));
@@ -657,7 +779,7 @@ export class AiService {
 
     return {
       model: modelName,
-      ...(strictOpenAi
+      ...(useStrictJsonSchema
         ? {
             response_format: {
               type: 'json_schema',
@@ -708,6 +830,7 @@ export class AiService {
     body: Record<string, unknown>,
     deadlineMs: number,
     withImages: boolean,
+    allowSchemaFallback = true,
   ): Promise<Record<string, unknown>> {
     const key = this.config.apiKey.trim();
     if (!key) {
@@ -731,9 +854,14 @@ export class AiService {
       throw new ResponseTimeoutError();
     }
 
+    if (res.status === 429) {
+      throw new RateLimitError('请求频率达到上限，请稍后重试。');
+    }
+
     if (res.status < 200 || res.status >= 300) {
       let reason = '请核对模型名称与密钥设置，或稍后重试。';
       let isContentLimit = res.status === 413;
+      let isSchemaUnsupported = false;
       try {
         const errDoc = (await res.json()) as Record<string, unknown>;
         const errObj =
@@ -749,13 +877,29 @@ export class AiService {
             detail.includes('maximum context length') ||
             detail.includes('context length exceeded') ||
             detail.includes('range of input length');
+          isSchemaUnsupported =
+            detail.includes('response_format') ||
+            detail.includes('json_schema') ||
+            detail.includes('structured output');
         }
         if (code === 'insufficient_quota') reason = '账户可用额度不足，请检查 API 账单。';
         else if (code === 'invalid_api_key') reason = 'API Key 认证未通过，请核对密钥。';
-        else if (code === 'rate_limit_exceeded') reason = '请求频率达到上限，请稍后重试。';
-        else if (code === 'model_not_found') reason = '该模型名称不可用或当前账号无权限。';
-      } catch {
+        else if (code === 'rate_limit_exceeded') {
+          throw new RateLimitError('请求频率达到上限，请稍后重试。');
+        } else if (code === 'model_not_found') reason = '该模型名称不可用或当前账号无权限。';
+      } catch (e) {
+        if (e instanceof RateLimitError) throw e;
         // 部分网关仅返回非 JSON 状态文本。
+      }
+
+      // 部分第三方兼容网关若不支持 json_schema 参数，自动降级为 json_object 重试一次。
+      const rf = body.response_format as Record<string, unknown> | undefined;
+      if (allowSchemaFallback && isSchemaUnsupported && rf?.type === 'json_schema') {
+        const fallbackBody: Record<string, unknown> = {
+          ...body,
+          response_format: { type: 'json_object' },
+        };
+        return this.postChatBody(fallbackBody, deadlineMs, withImages, false);
       }
 
       if (withImages && res.status === 413) {

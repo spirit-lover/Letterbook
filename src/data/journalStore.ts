@@ -1,13 +1,11 @@
 import { create } from 'zustand';
 import {
+  applyAiOperationsToMemories,
   compareEvidence,
   findReviewSelectionConflict,
-  HEALTH_WORD_KIND_MAP,
   isHealthMemory,
   mergeSlotValues,
-  reconcileProposalsIntoMemories,
-  sameMemoryMatter,
-} from '@/domain/memoryRules';
+} from '@/domain/memoryExecutor';
 import { createManualMessage } from '@/domain/importers';
 import { BUILTIN_PERSONAS, getSectionDef } from '@/domain/sections';
 import {
@@ -270,23 +268,15 @@ export class JournalEngine {
   }
 
   /**
-   * 查找与某条待确认记录指向同一事项且当前已生效的已有档案记录（用于并排对照展示）。
+   * 查找与某条待确认记录关联且当前已生效的已有档案记录（直接依据 AI 标注的 `targetId` 外键，不做本地语义猜测）。
    */
   findConflictingSavedMemory(
     personId: string,
     pending: MemoryEntry,
   ): MemoryEntry | undefined {
-    if (pending.targetId) {
-      const explicit = this.getMemory(personId, pending.targetId);
-      if (explicit && explicit.status === 'saved') return explicit;
-    }
-    if (isHealthMemory(pending)) return undefined;
-    return this.getMemories(personId).find(
-      (o) =>
-        o.id !== pending.id &&
-        o.status === 'saved' &&
-        sameMemoryMatter(pending, o),
-    );
+    if (!pending.targetId) return undefined;
+    const explicit = this.getMemory(personId, pending.targetId);
+    return explicit && explicit.status === 'saved' ? explicit : undefined;
   }
 
   /**
@@ -511,10 +501,39 @@ export class JournalEngine {
       }
       const kind: MemoryKind =
         params.section === 'health'
-          ? HEALTH_WORD_KIND_MAP[cleanSlot] ?? existing?.kind ?? 'symptom'
+          ? cleanSlot === '经期'
+            ? 'period'
+            : existing?.kind ?? 'symptom'
           : 'fact';
 
-      savedEntry = {
+      const contentChanged = Boolean(
+        existing &&
+          (params.section !== existing.section ||
+            cleanSlot !== existing.slot ||
+            cleanSummary !== existing.summary),
+      );
+      const prevLinkedSources = existing
+        ? [
+            ...(existing.reviewedSources ?? []),
+            ...existing.sources,
+            ...(existing.eventSources ?? []),
+          ]
+        : [];
+      const hasExplicitSources = params.sources !== undefined;
+      // 手动修改已有条目内容且未重新绑定原话时，解绑过时的旧聊天原话并记入 reviewedSources 防止重新提炼复活。
+      const nextSources = hasExplicitSources
+        ? [...params.sources!]
+        : contentChanged
+          ? []
+          : (existing?.sources ?? []);
+      const nextReviewedSources =
+        hasExplicitSources || contentChanged
+          ? Array.from(new Set(prevLinkedSources))
+          : existing?.reviewedSources;
+      const cleanStartedOn =
+        params.section === 'health' ? params.startedOn?.trim() || undefined : undefined;
+
+      const baseEntry: MemoryEntry = {
         ...existing,
         id: existing?.id ?? uid(),
         speaker:
@@ -531,16 +550,26 @@ export class JournalEngine {
         meaning: cleanSummary,
         summary: cleanSummary,
         kind,
-        sources: params.sources ? [...params.sources] : (existing?.sources ?? []),
+        sources: nextSources,
+        ...(nextReviewedSources && nextReviewedSources.length > 0
+          ? { reviewedSources: nextReviewedSources }
+          : {}),
         status: 'saved',
         direct: true,
         locked: true,
-        manual: existing ? Boolean(existing.manual) : true,
+        manual: existing ? Boolean(existing.manual) || contentChanged : true,
         ...(secDef.layout === 'checklist'
           ? { done: params.done ?? existing?.done ?? false }
           : {}),
-        ...(params.startedOn ? { startedOn: params.startedOn } : {}),
+        ...(cleanStartedOn ? { startedOn: cleanStartedOn } : {}),
       };
+      if (hasExplicitSources || contentChanged) {
+        delete (baseEntry as { eventSources?: unknown }).eventSources;
+      }
+      if (!cleanStartedOn) {
+        delete (baseEntry as { startedOn?: unknown }).startedOn;
+      }
+      savedEntry = baseEntry;
 
       await this.commitBatch({
         upserts: [
@@ -798,13 +827,11 @@ export class JournalEngine {
         Boolean(this.getMessage(personId, m.id)),
       );
       const { updatedMemories, savedDelta, pendingDelta } =
-        reconcileProposalsIntoMemories({
+        applyAiOperationsToMemories({
           selectedMessages: validSelected,
           proposals,
           existingMemories: this.getMemories(personId),
           lookupMessage: (id) => this.getMessage(personId, id),
-          findPriorMessageInChat: (msg) =>
-            this.findPriorMessageInChat(personId, msg),
         });
 
       savedCount = savedDelta;
@@ -924,9 +951,7 @@ export class JournalEngine {
         const secDef = getSectionDef(nextSection);
 
         if (action === 'append') {
-          const target =
-            (f.targetId ? savedMap.get(f.targetId) : undefined) ??
-            Array.from(savedMap.values()).find((o) => sameMemoryMatter(f, o));
+          const target = f.targetId ? savedMap.get(f.targetId) : undefined;
           if (target) {
             const mergedText = mergeSlotValues(target.summary, nextSummary);
             const mergedDoc: MemoryEntry = {
@@ -971,60 +996,53 @@ export class JournalEngine {
           item: nextItem,
         };
 
-        if (effectiveStatus === 'saved' && !isHealthMemory(f)) {
-          const same = Array.from(savedMap.values()).filter((o) =>
-            sameMemoryMatter(probe, o),
-          );
-          const meaning =
-            nextSummary !== f.summary ? nextSummary : f.meaning || nextSummary;
-          const equal = same.find(
-            (o) => (o.meaning || o.summary) === meaning && o.section === nextSection,
-          );
-          if (equal) {
-            const latestF = latestMsgOf(f);
-            const latestEq = latestMsgOf(equal);
-            const useF =
-              latestF && (!latestEq || compareEvidence(latestF, latestEq) > 0);
-            const mergedEqual: MemoryEntry = {
-              ...equal,
-              locked: true,
-              direct: true,
-              sources: useF
-                ? [latestF.id]
-                : latestEq
-                  ? [latestEq.id]
-                  : equal.sources,
-              reviewedSources: Array.from(
-                new Set([
-                  ...(equal.reviewedSources ?? []),
-                  ...equal.sources,
-                  ...f.sources,
-                ]),
-              ),
-            };
-            upserts.push({
-              scope: personId,
-              kind: 'memory',
-              id: mergedEqual.id,
-              data: mergedEqual,
-            });
-            savedMap.set(mergedEqual.id, mergedEqual);
-            deletes.push({ scope: personId, kind: 'memory', id: f.id });
-            continue;
-          }
+        if (effectiveStatus === 'saved' && !isHealthMemory(f) && f.targetId) {
+          const oldTarget = savedMap.get(f.targetId);
+          if (oldTarget) {
+            if (oldTarget.summary === nextSummary && oldTarget.section === nextSection) {
+              const latestF = latestMsgOf(f);
+              const latestEq = latestMsgOf(oldTarget);
+              const useF =
+                latestF && (!latestEq || compareEvidence(latestF, latestEq) > 0);
+              const mergedEqual: MemoryEntry = {
+                ...oldTarget,
+                locked: true,
+                direct: true,
+                sources: useF
+                  ? [latestF.id]
+                  : latestEq
+                    ? [latestEq.id]
+                    : oldTarget.sources,
+                reviewedSources: Array.from(
+                  new Set([
+                    ...(oldTarget.reviewedSources ?? []),
+                    ...oldTarget.sources,
+                    ...f.sources,
+                  ]),
+                ),
+              };
+              upserts.push({
+                scope: personId,
+                kind: 'memory',
+                id: mergedEqual.id,
+                data: mergedEqual,
+              });
+              savedMap.set(mergedEqual.id, mergedEqual);
+              deletes.push({ scope: personId, kind: 'memory', id: f.id });
+              continue;
+            }
 
-          // 覆盖旧说法：将冲突的旧记录平滑转为历史 `past`。
-          for (const old of same) {
-            savedMap.delete(old.id);
+            // 覆盖旧说法：将 AI 关联的旧记录平滑转为历史 `past`。
+            savedMap.delete(oldTarget.id);
             const pastDoc: MemoryEntry = {
-              ...old,
+              ...oldTarget,
               status: 'past',
               locked: true,
             };
             upserts.push({
               scope: personId,
               kind: 'memory',
-              id: old.id,
+              id: oldTarget.id,
               data: pastDoc,
             });
           }
@@ -1061,26 +1079,16 @@ export class JournalEngine {
   }
 
   /**
-   * 一键采用全部与现有档案无冲突、且彼此无互斥的待确认新增条目。
+   * 一键采用全部无 `targetId` 冲突关联的待确认新增条目。
    */
   async acceptAllNonConflictingPending(personId: string): Promise<number> {
     const pendingList = this.getMemories(personId).filter(
       (f) => f.status === 'pending',
     );
     const safeIds: string[] = [];
-    const seenMatters = new Set<string>();
 
     for (const f of pendingList) {
       if (this.findConflictingSavedMemory(personId, f)) continue;
-      if (!isHealthMemory(f)) {
-        const groupKey =
-          f.section === 'likes' || f.section === 'dislikes'
-            ? 'taste'
-            : f.section;
-        const key = `${f.speaker}::${groupKey}::${f.item || f.slot}`;
-        if (seenMatters.has(key)) continue;
-        seenMatters.add(key);
-      }
       safeIds.push(f.id);
     }
 
@@ -1106,17 +1114,52 @@ export class JournalEngine {
         pending.status !== 'pending' ||
         target.status !== 'saved' ||
         !isHealthMemory(pending) ||
-        !sameMemoryMatter(pending, target)
+        !isHealthMemory(target)
       ) {
         throw new Error('健康事件已更新，请刷新后重新选择。');
       }
 
+      const latestOf = (entry: MemoryEntry): ChatMessage | undefined => {
+        const msgs = entry.sources
+          .map((sid) => this.getMessage(personId, sid))
+          .filter((m): m is ChatMessage => Boolean(m));
+        return msgs.length
+          ? msgs.reduce((a, b) => (compareEvidence(a, b) >= 0 ? a : b))
+          : undefined;
+      };
+      const latestPending = latestOf(pending);
+      const latestTarget = latestOf(target);
+      const pendingIsNewer =
+        Boolean(latestPending) &&
+        (!latestTarget || compareEvidence(latestPending!, latestTarget) >= 0);
+      const latestSources = pendingIsNewer
+        ? [latestPending!.id]
+        : latestTarget
+          ? [latestTarget.id]
+          : pending.sources.length
+            ? pending.sources
+            : target.sources;
+      const mergedEventSources = Array.from(
+        new Set([
+          ...latestSources,
+          ...(target.eventSources ?? []),
+          ...target.sources,
+          ...pending.sources,
+          ...(pending.eventSources ?? []),
+        ]),
+      );
+
       const start = target.startedOn ?? pending.startedOn;
       const merged: MemoryEntry = {
         ...target,
-        summary: target.locked ? target.summary : pending.summary,
+        summary: target.locked
+          ? target.summary
+          : pendingIsNewer
+            ? pending.summary
+            : target.summary,
         ...(start ? { startedOn: start } : {}),
-        sources: pending.sources.length ? pending.sources : target.sources,
+        sources: latestSources,
+        eventSources: mergedEventSources,
         reviewedSources: Array.from(
           new Set([
             ...(target.reviewedSources ?? []),
@@ -1383,12 +1426,11 @@ export async function seedDemoArchive(engine: JournalEngine): Promise<void> {
     await engine.archiveExtractedBatch(who, [msg], [
       {
         source: msg.id,
-        quote: item.text,
+        action: 'save',
         section: item.section,
         slot: item.slot,
         summary: item.summary,
         about: item.section === 'todos' || item.section === 'wishes' ? 'us' : 'her',
-        clear: true,
       },
     ]);
   }

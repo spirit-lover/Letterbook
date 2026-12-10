@@ -41,7 +41,7 @@ type ScopeMode = 'unorganized' | 'recentDays' | 'manual';
 
 /**
  * 通用分幕整理控制台：
- * 本地过滤寒暄占位 -> 90 分钟时间窗分幕 -> 任意已配置文本大模型断点续传提炼。
+ * 按 90 分钟物理时间窗切分完整对话幕 -> 交由 AI 结合已有档案与跨幕上下文全权提炼 -> 断点续传原子落盘。
  */
 export function OrganizeScreen({
   route,
@@ -128,7 +128,7 @@ export function OrganizeScreen({
         }),
       );
       await runner.advance({
-        concurrency: 2,
+        concurrency: 1,
         isCancelled: () => unmountedRef.current,
       });
     } catch (e) {
@@ -195,8 +195,8 @@ export function OrganizeScreen({
     if (scenes.length === 0) {
       await engine.archiveExtractedBatch(personId, targetMsgs, []);
       setNotice({
-        title: '已完成本地预筛',
-        detail: '所选记录全部为纯表情、分享或极短寒暄，无需耗费模型额度，已直接标记为已整理。',
+        title: '无需提炼的空消息',
+        detail: '所选记录不含可发送正文，已直接标记为已整理。',
       });
       return;
     }
@@ -436,7 +436,7 @@ export function OrganizeScreen({
                 >
                   {unorgCount === 0
                     ? '再次导入更新的微信 / 抖音 / 小红书记录后，新消息会自动出现在此处；也可切换到「按时间段」或「手动挑选」重新复盘旧对话。'
-                    : `系统已自动剔除纯表情与系统噪音，按 90 分钟对话时间窗切分为 ${scenes.length} 幕连贯对话，完整保留喜好讨论与承诺的前因后果。`}
+                    : `已按 90 分钟时间窗切分为 ${scenes.length} 幕完整连贯对话，原样保留所有上下文发交 AI 结合已有档案精准提炼与归属核验。`}
                 </Text>
               </SoftCard>
             </View>
@@ -477,8 +477,8 @@ export function OrganizeScreen({
               </View>
               <SoftCard style={{ marginTop: spacing.lg }}>
                 <Text style={[typography.body, { color: colors.inkSecondary }]}>
-                  命中 {targetMsgs.length} 条原话 → 过滤纯寒暄占位后共{' '}
-                  {scenes.length} 幕连续对话。已手工锁定的档案条目不会被覆盖。
+                  命中 {targetMsgs.length} 条原话 → 按时间窗切分为{' '}
+                  {scenes.length} 幕连续对话，交由 AI 全权提炼。已手工锁定的档案条目不会被覆盖。
                 </Text>
               </SoftCard>
             </View>
@@ -585,7 +585,7 @@ export function OrganizeScreen({
       <ConfirmModal
         visible={confirmStart}
         title={`开始分幕提炼 ${scenes.length} 幕对话？`}
-        detail={`已从 ${targetMsgs.length} 条原话中剔除纯表情与系统噪音，将发往 ${modelCfg?.model ?? ''} 逐幕提炼个人简介、喜好、忌口、守护红线与相处原则。中途可随时安全暂停。`}
+        detail={`将把这 ${targetMsgs.length} 条完整原话逐幕发往 ${modelCfg?.model ?? ''}，结合已有档案与跨幕上下文精准提炼并判断主体归属。中途可随时安全暂停。`}
         confirmLabel="开始提炼"
         onCancel={() => setConfirmStart(false)}
         onConfirm={executeStart}

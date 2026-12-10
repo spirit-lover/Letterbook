@@ -43,6 +43,7 @@ import {
 import { CaptureScreen } from '@/features/capture/CaptureScreen';
 import { ImportWizardScreen } from '@/features/capture/ImportWizardScreen';
 import { OrganizeScreen } from '@/features/capture/OrganizeScreen';
+import { LoveReportScreen } from '@/features/notebook/LoveReportScreen';
 import {
   EditMemoryScreen,
   MemoryDetailScreen,
@@ -440,6 +441,7 @@ export function AppNavigator() {
           component={ReplyStandaloneScreen}
         />
         <Stack.Screen name="ContextPicker" component={ContextPickerScreen} />
+        <Stack.Screen name="LoveReport" component={LoveReportScreen} />
         <Stack.Screen name="SettingsCenter" component={SettingsScreen} />
       </Stack.Navigator>
     </NavigationContainer>

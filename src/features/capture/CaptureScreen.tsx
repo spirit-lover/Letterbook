@@ -26,6 +26,12 @@ import {
   SoftTextField,
 } from '@/components/ui/Primitives';
 import {
+  composeDateSummary,
+  DatePickerField,
+  getZodiacSign,
+  splitDateAndNote,
+} from '@/components/ui/DatePickerField';
+import {
   ActionSheetModal,
   ConfirmModal,
   NoticeModal,
@@ -75,6 +81,8 @@ export function CaptureScreen({
   );
   const [slotText, setSlotText] = useState('');
   const [summaryText, setSummaryText] = useState('');
+  const [noteDateValue, setNoteDateValue] = useState('');
+  const [noteStartedOn, setNoteStartedOn] = useState('');
   const [pickingNoteSection, setPickingNoteSection] = useState(false);
 
   // 截图识别状态
@@ -109,6 +117,8 @@ export function CaptureScreen({
   if (!engine) return null;
   const personName = engine.getPerson(personId)?.name ?? '她';
   const noteSecDef = getSectionDef(noteSection);
+  const isNoteBirthdaySlot =
+    noteSection === 'profile' && slotText.includes('生日');
   const idle = busyPhase === null;
 
   /**
@@ -223,14 +233,26 @@ export function CaptureScreen({
   };
 
   /**
-   * 保存手写直录档案记录。
+   * 保存手写直录档案记录（日期类板块自动组合所选日期与可选备注）。
    */
   const handleSaveDirectNote = async () => {
     try {
+      if (noteSection === 'dates' && !noteDateValue.trim()) {
+        setNoticeMsg({
+          title: '请先选择日期',
+          detail: '重要日子与纪念日请通过日期选择器选定具体日期。',
+        });
+        return;
+      }
+      const finalSummary =
+        noteSection === 'dates'
+          ? composeDateSummary(noteDateValue, summaryText)
+          : summaryText;
       await engine.upsertMemory(personId, {
         section: noteSection,
         slot: slotText,
-        summary: summaryText,
+        summary: finalSummary,
+        startedOn: noteSection === 'health' ? noteStartedOn.trim() : undefined,
       });
       navigation.goBack();
     } catch (e) {
@@ -360,13 +382,67 @@ export function CaptureScreen({
               </>
             ) : null}
 
-            <SectionHeader title="具体内容" />
+            {noteSection === 'health' ? (
+              <>
+                <SectionHeader title="开始日期（选填）" />
+                <DatePickerField
+                  value={noteStartedOn}
+                  placeholder="点击选择开始日期"
+                  modalTitle="选择开始日期"
+                  onChange={(next) => setNoteStartedOn(next)}
+                />
+              </>
+            ) : null}
+
+            {noteSection === 'dates' ? (
+              <>
+                <SectionHeader title="选择日期" />
+                <DatePickerField
+                  value={noteDateValue}
+                  placeholder="点击选择重要日子或纪念日"
+                  modalTitle="选择重要日期"
+                  allowMonthDayToggle
+                  onChange={(next) => setNoteDateValue(next)}
+                />
+              </>
+            ) : null}
+
+            {isNoteBirthdaySlot ? (
+              <>
+                <SectionHeader title="选择生日日期（自动匹配星座）" />
+                <DatePickerField
+                  value={splitDateAndNote(summaryText).dateValue}
+                  placeholder="点击选择生日"
+                  modalTitle="选择生日日期"
+                  allowMonthDayToggle
+                  defaultMode="month-day"
+                  onChange={(next, parts) => {
+                    if (!next) {
+                      setSummaryText('');
+                      return;
+                    }
+                    const zodiac = parts
+                      ? getZodiacSign(parts.month, parts.day)
+                      : '';
+                    setSummaryText(zodiac ? `${next} · ${zodiac}` : next);
+                  }}
+                />
+              </>
+            ) : null}
+
+            <SectionHeader
+              title={noteSection === 'dates' ? '补充说明（选填）' : '具体内容'}
+            />
             <SoftTextField
               value={summaryText}
               onChangeText={setSummaryText}
-              placeholder="写下她的喜好、忌口、守护红线或需要改进的沟通细节…"
+              placeholder={
+                noteSection === 'dates'
+                  ? '例如：在一起纪念日、第一次见面的地方…'
+                  : '写下她的喜好、忌口、守护红线或需要改进的沟通细节…'
+              }
               multiline
-              minLines={4}
+              minLines={noteSection === 'dates' ? 2 : 4}
             />
 
             <PillButton
@@ -644,7 +720,18 @@ export function CaptureScreen({
         onClose={() => setPickingNoteSection(false)}
         onSelect={(k) => {
           setPickingNoteSection(false);
-          setNoteSection(k as ProfileSectionKey);
+          const nextSec = k as ProfileSectionKey;
+          if (nextSec !== noteSection) {
+            if (noteSection === 'dates' && nextSec !== 'dates') {
+              setSummaryText(composeDateSummary(noteDateValue, summaryText));
+              setNoteDateValue('');
+            } else if (noteSection !== 'dates' && nextSec === 'dates') {
+              const parsed = splitDateAndNote(summaryText);
+              setNoteDateValue(parsed.dateValue);
+              setSummaryText(parsed.note);
+            }
+            setNoteSection(nextSec);
+          }
         }}
       />
 

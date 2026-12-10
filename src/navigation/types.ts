@@ -51,5 +51,8 @@ export type RootStackParamList = {
     personId: string;
     sourceMessageId?: string;
   };
+  LoveReport: {
+    personId: string;
+  };
   SettingsCenter: undefined;
 };

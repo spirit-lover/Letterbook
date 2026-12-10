@@ -1,3 +1,9 @@
+import {
+  composeDateSummary,
+  getZodiacSign,
+  parseSelectableDate,
+  splitDateAndNote,
+} from '@/domain/dateSelection';
 import { JournalEngine } from '@/data/journalStore';
 import { createMemoryStorageBackend } from '@/data/storageBackend';
 import { createManualMessage } from '@/domain/importers';
@@ -71,49 +77,31 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
     expect(md).toContain('# 多给她笃定的安全感，先接住情绪再沟通。');
   });
 
-  test('一般身体感受（累/困）只留在原话中，明确症状与经期独立入档', async () => {
-    for (const [idx, text] of ['好累', '今天也很累', '好困'].entries()) {
-      const m = createManualMessage('微信', '她', text, {
-        time: `2026-11-0${idx + 1}T08:00:00Z`,
-      });
-      await engine.importMessages(who, [m]);
-      await engine.archiveExtractedBatch(who, [m], [
-        {
-          source: m.id,
-          quote: text,
-          section: 'profile',
-          slot: '状态',
-          summary: text,
-          kind: 'feeling',
-          clear: true,
-        },
-      ]);
-    }
-    expect(engine.getOrderedMessages(who)).toHaveLength(3);
-    expect(engine.getMemories(who)).toHaveLength(0);
-
-    const mixed = createManualMessage('微信', '她', '今天很累，还发烧了', {
+  test('AI 显式操作指令执行：空结果直接标记已整理，save/update/append/pending 严格按指令落盘', async () => {
+    const feelingMsg = createManualMessage('微信', '她', '今天好累好困', {
+      time: '2026-11-01T08:00:00Z',
+    });
+    const feverMsg = createManualMessage('微信', '她', '今天很累，还发烧了', {
       time: '2026-11-04T08:00:00Z',
     });
-    await engine.importMessages(who, [mixed]);
-    await engine.archiveExtractedBatch(who, [mixed], [
+    await engine.importMessages(who, [feelingMsg, feverMsg]);
+
+    // AI 判断日常疲惫不值得入档，返回空列表，但消息水位仍正常推进。
+    await engine.archiveExtractedBatch(who, [feelingMsg], []);
+    expect(engine.getMemories(who)).toHaveLength(0);
+    expect(engine.getUnorganizedMessages(who).map((m) => m.id)).toEqual([
+      feverMsg.id,
+    ]);
+
+    await engine.archiveExtractedBatch(who, [feverMsg], [
       {
-        source: mixed.id,
-        quote: '很累',
-        section: 'profile',
-        slot: '精力',
-        summary: '很累',
-        kind: 'feeling',
-        clear: true,
-      },
-      {
-        source: mixed.id,
-        quote: '发烧',
+        source: feverMsg.id,
+        action: 'save',
         section: 'health',
         slot: '发烧',
         summary: '发烧',
+        about: 'her',
         kind: 'symptom',
-        clear: true,
       },
     ]);
     const saved = engine.getMemories(who);
@@ -122,43 +110,38 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
     expect(saved[0].section).toBe('health');
   });
 
-  test('跨喜好与忌口同事项前后矛盾准确进入待确认，采用后旧记录转为 past，且同槽位并列喜好支持 append 合并', async () => {
+  test('AI 冲突待确认与锁定条目的并列追加保护闭环', async () => {
     const a = createManualMessage('微信', '她', '我不吃香菜', {
       time: '2026-11-01T08:00:00Z',
     });
-    const b = createManualMessage('微信', '她', '香菜我也不吃', {
-      time: '2026-11-03T08:00:00Z',
-    });
-    await engine.importMessages(who, [b, a]);
-    for (const m of [b, a]) {
-      await engine.archiveExtractedBatch(who, [m], [
-        {
-          source: m.id,
-          quote: m.text,
-          section: 'dislikes',
-          slot: '香菜',
-          summary: '不吃香菜',
-          meaning: m.text,
-          clear: true,
-        },
-      ]);
-    }
-    const first = engine.getMemories(who)[0];
-    expect(first.section).toBe('dislikes');
-    expect(first.sources).toEqual([b.id]);
-
     const changed = createManualMessage('微信', '她', '我现在吃香菜了', {
       time: '2026-11-08T08:00:00Z',
     });
-    await engine.importMessages(who, [changed]);
+    await engine.importMessages(who, [a, changed]);
+    await engine.archiveExtractedBatch(who, [a], [
+      {
+        source: a.id,
+        action: 'save',
+        section: 'dislikes',
+        slot: '香菜',
+        summary: '不吃香菜',
+        about: 'her',
+      },
+    ]);
+    const first = engine.getMemories(who)[0];
+    expect(first.section).toBe('dislikes');
+
+    // AI 识别与已有记录冲突，直接输出 pending + targetId + suggestedAction='replace'。
     await engine.archiveExtractedBatch(who, [changed], [
       {
         source: changed.id,
-        quote: changed.text,
+        action: 'pending',
+        targetId: first.id,
+        suggestedAction: 'replace',
         section: 'likes',
         slot: '香菜',
         summary: '吃香菜',
-        clear: true,
+        about: 'her',
       },
     ]);
 
@@ -174,7 +157,7 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
       'saved',
     ]);
 
-    // 测试并列喜好合并追加 append
+    // 测试人工锁定条目不被 AI append 静默覆写，自动转 pending 后由人工点合并追加。
     const f1 = createManualMessage('微信', '她', '我喜欢满天星和玫瑰', {
       time: '2026-11-10T08:00:00Z',
     });
@@ -182,7 +165,7 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
       time: '2026-11-12T08:00:00Z',
     });
     await engine.importMessages(who, [f1, f2]);
-    await engine.upsertMemory(who, {
+    const lockedFlower = await engine.upsertMemory(who, {
       section: 'likes',
       slot: '花',
       summary: '满天星和玫瑰',
@@ -191,17 +174,19 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
     await engine.archiveExtractedBatch(who, [f2], [
       {
         source: f2.id,
-        quote: '郁金香',
+        action: 'append',
+        targetId: lockedFlower.id,
+        suggestedAction: 'append',
         section: 'likes',
         slot: '花',
         summary: '郁金香',
-        mergeMode: 'append',
-        clear: true,
+        about: 'her',
       },
     ]);
     const flowerPending = engine
       .getMemories(who)
       .find((x) => x.status === 'pending' && x.slot === '花')!;
+    expect(flowerPending.targetId).toBe(lockedFlower.id);
     await engine.reviewMemories(who, [flowerPending.id], 'append');
 
     const activeFlower = engine
@@ -211,13 +196,7 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
     expect(activeFlower.sources).toEqual(expect.arrayContaining([f1.id, f2.id]));
   });
 
-  test('主体归属硬门禁：男方自述 100% 拦截，复述她的事进待确认，男方改进承诺正常入 todos', async () => {
-    const mySelfTalk = createManualMessage(
-      '微信',
-      '我',
-      '我是江苏人，大学读软件工程，平时不吃香菜',
-      { time: '2026-11-10T08:00:00Z' },
-    );
+  test('AI 决策待确认与直接入档：男方复述进 pending，承诺与她自述直接入档', async () => {
     const myNoteAboutHer = createManualMessage(
       '微信',
       '我',
@@ -234,40 +213,16 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
       time: '2026-11-10T08:15:00Z',
     });
 
-    await engine.importMessages(who, [
-      mySelfTalk,
-      myNoteAboutHer,
-      myPromise,
-      herSelfTalk,
-    ]);
-
-    const rejected = await engine.archiveExtractedBatch(who, [mySelfTalk], [
-      {
-        source: mySelfTalk.id,
-        section: 'profile',
-        slot: '老家',
-        summary: '江苏人',
-        about: 'me',
-        clear: true,
-      },
-      {
-        source: mySelfTalk.id,
-        section: 'dislikes',
-        slot: '食物',
-        summary: '不吃香菜',
-        clear: true,
-      },
-    ]);
-    expect(rejected).toEqual({ saved: 0, pending: 0 });
+    await engine.importMessages(who, [myNoteAboutHer, myPromise, herSelfTalk]);
 
     const noteRes = await engine.archiveExtractedBatch(who, [myNoteAboutHer], [
       {
         source: myNoteAboutHer.id,
+        action: 'pending',
         section: 'profile',
         slot: '穿戴尺码',
         summary: '穿37码的鞋',
         about: 'her',
-        clear: true,
       },
     ]);
     expect(noteRes).toEqual({ saved: 0, pending: 1 });
@@ -278,19 +233,19 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
       [
         {
           source: myPromise.id,
+          action: 'save',
           section: 'todos',
           slot: '沟通习惯',
           summary: '发文字最后不加老气emoji',
           about: 'us',
-          clear: true,
         },
         {
           source: herSelfTalk.id,
+          action: 'save',
           section: 'profile',
           slot: '老家与星座',
           summary: '苏州人，天秤座',
           about: 'her',
-          clear: true,
         },
       ],
     );
@@ -319,19 +274,24 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
     await engine.archiveExtractedBatch(who, [m1], [
       {
         source: m1.id,
+        action: 'save',
         section: 'likes',
         slot: '奶茶甜度',
         summary: '三分糖',
-        clear: true,
       },
     ]);
+    const savedTea = engine
+      .getMemories(who)
+      .find((f) => f.slot === '奶茶甜度')!;
     await engine.archiveExtractedBatch(who, [m2], [
       {
         source: m2.id,
+        action: 'pending',
+        targetId: savedTea.id,
+        suggestedAction: 'replace',
         section: 'likes',
         slot: '奶茶甜度',
         summary: '无糖',
-        clear: true,
       },
     ]);
 
@@ -345,10 +305,10 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
     await engine.archiveExtractedBatch(who, [m1], [
       {
         source: m1.id,
+        action: 'save',
         section: 'likes',
         slot: '奶茶甜度',
         summary: '三分糖',
-        clear: true,
       },
     ]);
     expect(await engine.clearChatHistory(who)).toBe(2);
@@ -361,5 +321,116 @@ describe('手帐活文档 CRUD、主体归属门禁、待确认冲突裁决与 4
     expect(engine.getPeople()).toHaveLength(0);
     expect(engine.currentPersonId).toBe('');
     expect(engine.getPersonas()).toHaveLength(3);
+  });
+
+  test('更新档案内容后原话溯源同步指向最新记录，手动改写解绑旧原话且防止复活', async () => {
+    const oldMsg = createManualMessage('微信', '她', '我今天来姨妈了有点不舒服', {
+      time: '2026-11-01T08:00:00Z',
+    });
+    const newMsg = createManualMessage('微信', '她', '姨妈第三天好很多了', {
+      time: '2026-11-03T08:00:00Z',
+    });
+    await engine.importMessages(who, [oldMsg, newMsg]);
+
+    // 1. 健康事件由 AI 指定 update + targetId 后，sources 应指向最新原话并保留 eventSources 全历程
+    await engine.archiveExtractedBatch(who, [oldMsg], [
+      {
+        source: oldMsg.id,
+        action: 'save',
+        section: 'health',
+        slot: '经期',
+        summary: '第一天有点不舒服',
+        kind: 'period',
+        startedOn: '2026-11-01',
+      },
+    ]);
+    const initialHealth = engine
+      .getMemories(who)
+      .find((m) => m.section === 'health')!;
+    await engine.archiveExtractedBatch(who, [newMsg], [
+      {
+        source: newMsg.id,
+        action: 'update',
+        targetId: initialHealth.id,
+        section: 'health',
+        slot: '经期',
+        summary: '第三天好很多了',
+        kind: 'period',
+        startedOn: '2026-11-01',
+      },
+    ]);
+    const healthMem = engine.getMemories(who).find((m) => m.section === 'health')!;
+    expect(healthMem.summary).toBe('第三天好很多了');
+    expect(healthMem.sources).toEqual([newMsg.id]);
+    expect(healthMem.eventSources).toEqual(
+      expect.arrayContaining([oldMsg.id, newMsg.id]),
+    );
+
+    // 2. 手动编辑修改条目内容后，旧原话解绑并记入 reviewedSources 防止重新提炼复活
+    const teaMsg = createManualMessage('微信', '她', '我喜欢喝三分糖桂花乌龙', {
+      time: '2026-11-05T08:00:00Z',
+    });
+    await engine.importMessages(who, [teaMsg]);
+    await engine.archiveExtractedBatch(who, [teaMsg], [
+      {
+        source: teaMsg.id,
+        action: 'save',
+        section: 'likes',
+        slot: '奶茶',
+        summary: '三分糖桂花乌龙',
+      },
+    ]);
+    const teaMem = engine.getMemories(who).find((m) => m.slot === '奶茶')!;
+    expect(teaMem.sources).toEqual([teaMsg.id]);
+
+    const edited = await engine.upsertMemory(who, {
+      id: teaMem.id,
+      section: 'likes',
+      slot: '奶茶',
+      summary: '改喝无糖生椰拿铁',
+    });
+    expect(edited.sources).toEqual([]);
+    expect(edited.reviewedSources).toContain(teaMsg.id);
+    expect(edited.manual).toBe(true);
+
+    // 重新用旧消息提炼时不会复活旧记录
+    const replay = await engine.archiveExtractedBatch(who, [teaMsg], [
+      {
+        source: teaMsg.id,
+        action: 'save',
+        section: 'likes',
+        slot: '奶茶',
+        summary: '三分糖桂花乌龙',
+      },
+    ]);
+    expect(replay).toEqual({ saved: 0, pending: 0 });
+  });
+
+  test('日期选择器解析、组合与星座推算准确无误', () => {
+    expect(parseSelectableDate('2026-11-28')).toMatchObject({
+      year: 2026,
+      month: 11,
+      day: 28,
+      mode: 'full',
+      matched: true,
+    });
+    expect(parseSelectableDate('8月16日')).toMatchObject({
+      month: 8,
+      day: 16,
+      mode: 'month-day',
+      matched: true,
+    });
+    expect(splitDateAndNote('2026-08-16 · 一起去海边')).toEqual({
+      dateValue: '2026-08-16',
+      note: '一起去海边',
+    });
+    expect(splitDateAndNote('8月16日 · 狮子座')).toEqual({
+      dateValue: '8月16日',
+      note: '狮子座',
+    });
+    expect(composeDateSummary('2026-08-16', '纪念日')).toBe('2026-08-16 · 纪念日');
+    expect(composeDateSummary('2026-08-16', '')).toBe('2026-08-16');
+    expect(getZodiacSign(8, 16)).toBe('狮子座');
+    expect(getZodiacSign(1, 10)).toBe('摩羯座');
   });
 });

@@ -9,36 +9,25 @@ export type PlatformName = '微信' | '抖音' | '小红书';
 export type Speaker = '她' | '我';
 
 /**
- * 记忆事实指向的真实主体归属：
- * - `her`：专属于她的客观属性、喜恶、雷点、社交圈或健康事件
- * - `us`：双方关系共创（纪念日、心愿单、哄她指南、我需改进的沟通习惯与承诺）
- * - `me`：男方个人自述（硬门禁直接拦截丢弃，绝不混入她的档案）
- * - `other`：无关外人八卦（除社交圈备注降级待确认外一律拦截丢弃）
+ * 记忆事实指向的主体归属（由 AI 模型全权判断输出）。
  */
-export type MemoryAbout = 'her' | 'us' | 'me' | 'other';
+export type MemoryAbout = 'her' | 'us';
 
 /**
- * 候选记忆的语义类别：
+ * 档案记忆的语义类别：
  * - `fact`：长期客观事实、喜恶、雷点、原则、心愿或承诺
- * - `feeling`：累、困、饿等一般身体感受（保留原话，不入档案）
  * - `period` / `illness` / `symptom`：经期、疾病、症状等可多次独立发生的健康事件
  */
-export type MemoryKind =
-  | 'fact'
-  | 'feeling'
-  | 'period'
-  | 'illness'
-  | 'symptom';
+export type MemoryKind = 'fact' | 'period' | 'illness' | 'symptom';
 
 /**
- * 同槽位记忆的合并意图模式。
+ * AI 针对每条提炼结果输出的显式操作指令（本地纯数据执行器严格照此执行）：
+ * - `save`：全新确定的长期档案，直接入档
+ * - `append`：向指定已有条目（`targetId`）并列补充，AI 直接输出合并后的完整 `summary`
+ * - `update`：对指定已有条目（`targetId`）做同义更新或健康事件延续
+ * - `pending`：存在新旧冲突、归属不够笃定或需人工把关时，写入待确认列表
  */
-export type MergeMode = 'auto' | 'append' | 'replace';
-
-/**
- * 健康事件与既有记录的延续关系。
- */
-export type EpisodeRelation = 'new' | 'separate' | 'continuing' | 'unspecified';
+export type AiMemoryAction = 'save' | 'append' | 'update' | 'pending';
 
 /**
  * 档案记忆生命周期状态：
@@ -163,29 +152,26 @@ export interface MemoryEntry {
   readonly manual?: boolean;
   readonly done?: boolean;
   readonly startedOn?: string;
-  readonly relation?: EpisodeRelation;
-  readonly mergeMode?: MergeMode;
   readonly suggestedAction?: 'append' | 'replace';
   readonly targetId?: string;
 }
 
 /**
- * AI 从一幕对话中提取出的原始候选事实结构。
+ * AI 从一幕对话中直接输出的显式入档操作指令。
  */
 export interface ExtractedFactProposal {
   readonly source: string;
-  readonly quote?: string;
+  readonly action: AiMemoryAction;
+  readonly targetId?: string;
+  readonly suggestedAction?: 'append' | 'replace';
   readonly section: ProfileSectionKey;
   readonly slot: string;
   readonly summary: string;
   readonly about?: MemoryAbout;
-  readonly clear: boolean;
   readonly kind?: MemoryKind;
-  readonly meaning?: string;
-  readonly mergeMode?: MergeMode;
-  readonly episode?: EpisodeRelation;
-  readonly continuesSource?: string;
   readonly startedOn?: string;
+  /** 仅用于模型推理自检主语与归属依据，不持久化落盘。 */
+  readonly reason?: string;
 }
 
 /**

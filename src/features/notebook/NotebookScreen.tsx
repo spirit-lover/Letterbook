@@ -37,6 +37,11 @@ import {
 } from '@/components/ui/Primitives';
 import { NoticeModal, PromptModal } from '@/components/ui/FeedbackModals';
 import { useJournalStore } from '@/data/journalStore';
+import {
+  computeCompanionSummary,
+  computeCycleCare,
+  pickMemoryEcho,
+} from '@/domain/insights';
 import { renderProfileMarkdown } from '@/domain/markdown';
 import {
   getSectionDef,
@@ -48,6 +53,11 @@ import { formatDateLabel } from '@/domain/utils';
 import { RootStackParamList } from '@/navigation/types';
 import { copyTextToClipboard } from '@/services/devicePickers';
 import { radii, spacing, typography, useAppTheme } from '@/theme/tokens';
+import {
+  CompanionDashboardCard,
+  CycleCareCard,
+  MemoryEchoCard,
+} from './NotebookInsightsCards';
 
 type NavProp = NativeStackNavigationProp<RootStackParamList>;
 
@@ -66,6 +76,9 @@ export function NotebookScreen({ personId }: { personId: string }) {
   const [editingMotto, setEditingMotto] = useState(false);
   const [expandHealth, setExpandHealth] = useState(false);
   const [expandShares, setExpandShares] = useState(false);
+  const [echoOffset, setEchoOffset] = useState(0);
+  const [dismissEcho, setDismissEcho] = useState(false);
+  const [dismissCycleCare, setDismissCycleCare] = useState(false);
   const [toastMsg, setToastMsg] = useState<{ title: string; detail?: string } | null>(
     null,
   );
@@ -75,6 +88,7 @@ export function NotebookScreen({ personId }: { personId: string }) {
     const person = engine.getPerson(personId);
     if (!person) return null;
     const allMemories = engine.getMemories(personId);
+    const allMessages = engine.getOrderedMessages(personId);
     const savedValid = allMemories.filter(
       (f) => f.status === 'saved' && isHerValidMemory(f),
     );
@@ -91,6 +105,13 @@ export function NotebookScreen({ personId }: { personId: string }) {
       arr.push(item);
       grouped.set(item.section, arr);
     }
+
+    const companionSummary = computeCompanionSummary(allMemories);
+    const cycleCare = computeCycleCare(allMemories, (id) =>
+      engine.getMessage(personId, id),
+    );
+    const memoryEcho = pickMemoryEcho(allMessages, { seedOffset: echoOffset });
+
     return {
       person,
       savedValid,
@@ -98,13 +119,27 @@ export function NotebookScreen({ personId }: { personId: string }) {
       pendingCount,
       unorgCount,
       activeJob,
+      totalMessages: allMessages.length,
+      companionSummary,
+      cycleCare,
+      memoryEcho,
     };
-  }, [engine, personId, revision]);
+  }, [engine, personId, revision, echoOffset]);
 
   if (!engine || !snapshot) return null;
 
-  const { person, savedValid, grouped, pendingCount, unorgCount, activeJob } =
-    snapshot;
+  const {
+    person,
+    savedValid,
+    grouped,
+    pendingCount,
+    unorgCount,
+    activeJob,
+    totalMessages,
+    companionSummary,
+    cycleCare,
+    memoryEcho,
+  } = snapshot;
   const trimmedQuery = searchQuery.trim().toLowerCase();
 
   /**
@@ -320,6 +355,44 @@ export function NotebookScreen({ personId }: { personId: string }) {
               onEdit={() => setEditingMotto(true)}
             />
 
+            {/* 功能 1 & 7：陪伴天数、纪念日倒计时与恋爱小报入口仪表盘 */}
+            <CompanionDashboardCard
+              personName={person.name}
+              summary={companionSummary}
+              totalMessages={totalMessages}
+              onPressReport={() =>
+                navigation.navigate('LoveReport', { personId })
+              }
+              onPressDateMemory={openDetail}
+              onPressAddDate={() => openAddInSection('dates')}
+            />
+
+            {/* 功能 3：经期窗口临近/进行中贴心关怀提示（常规期自动隐藏不打扰） */}
+            {cycleCare &&
+            (cycleCare.phase === 'active' || cycleCare.phase === 'upcoming') &&
+            !dismissCycleCare ? (
+              <CycleCareCard
+                cycle={cycleCare}
+                onPressRecord={() => openAddInSection('health')}
+                onDismiss={() => setDismissCycleCare(true)}
+              />
+            ) : null}
+
+            {/* 功能 5：那年今日 / 时光拾句回忆卡片 */}
+            {memoryEcho && !dismissEcho ? (
+              <MemoryEchoCard
+                echo={memoryEcho}
+                onPressMessage={(anchorMessageId) =>
+                  navigation.navigate('MessageThread', {
+                    personId,
+                    anchorMessageId,
+                  })
+                }
+                onShuffle={() => setEchoOffset((v) => v + 1)}
+                onDismiss={() => setDismissEcho(true)}
+              />
+            ) : null}
+
             {!hasAnyPrimaryItem && healthItems.length === 0 ? (
               <EmptyStateCard
                 title={`开始记录关于${person.name}的一切`}
@@ -405,9 +478,8 @@ export function NotebookScreen({ personId }: { personId: string }) {
                     <TabooBannerCard items={items} onPressItem={openDetail} />
                   ) : sec.layout === 'table' ? (
                     <View>
-                      {/* 喜好与忌口顶部附带柔和速览胶囊标签（对齐风格 C 参考图） */}
-                      {(sec.key === 'likes' || sec.key === 'dislikes') &&
-                      items.length <= 6 ? (
+                      {/* 仅在「她的喜好」少量条目时展示顶部柔和速览胶囊；「不喜欢与忌口」统一仅以表格展示 */}
+                      {sec.key === 'likes' && items.length <= 6 ? (
                         <View style={styles.pillCloudRow}>
                           {items.map((item) => (
                             <Pressable
@@ -415,23 +487,13 @@ export function NotebookScreen({ personId }: { personId: string }) {
                               onPress={() => openDetail(item.id)}
                               style={[
                                 styles.quickTagPill,
-                                {
-                                  backgroundColor:
-                                    sec.key === 'dislikes'
-                                      ? colors.dangerSoft
-                                      : colors.surfaceSoft,
-                                },
+                                { backgroundColor: colors.surfaceSoft },
                               ]}
                             >
                               <Text
                                 style={[
                                   typography.caption,
-                                  {
-                                    color:
-                                      sec.key === 'dislikes'
-                                        ? colors.danger
-                                        : colors.ink,
-                                  },
+                                  { color: colors.ink },
                                 ]}
                               >
                                 {item.slot && item.slot !== '食物' && item.slot !== '记录'
@@ -527,6 +589,20 @@ export function NotebookScreen({ personId }: { personId: string }) {
                     >
                       ({healthItems.length})
                     </Text>
+                    {cycleCare && cycleCare.phase === 'normal' ? (
+                      <View
+                        style={[
+                          styles.inlineAddChip,
+                          { backgroundColor: colors.accentSoft },
+                        ]}
+                      >
+                        <Text
+                          style={[typography.micro, { color: colors.accent }]}
+                        >
+                          经期预计 {cycleCare.daysUntilNext} 天后
+                        </Text>
+                      </View>
+                    ) : null}
                   </View>
                   <View style={styles.collapseRight}>
                     <Pressable

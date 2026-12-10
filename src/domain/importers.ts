@@ -24,18 +24,6 @@ const SUPPORTED_PLATFORMS: ReadonlyArray<PlatformName> = ['微信', '抖音', '�
 const INLINE_DATA_URI_RE =
   /data:(image|audio|video)\/[a-zA-Z0-9.+-]+;base64,[A-Za-z0-9+/=\r\n]{64,}/g;
 
-/**
- * 识别纯媒体占位符或系统通知行：在时间线中保留供阅读，但分幕构建时跳过纯占位符。
- */
-const PURE_PLACEHOLDER_RE =
-  /^(?:\[(?:图片|图片未下载|媒体|表情|动画表情|自定义表情|语音(?:\s*\d+\s*秒)?|视频(?:\s*\d+\s*秒)?|系统消息|通话成功|视频通话邀请|语音通话|撤回了一条消息|拍一拍)\]|(?:对方|你)撤回了一条消息|.*拍了拍.*)$/;
-
-/**
- * 识别极短无信息量的纯应答寒暄，仅当整句无实质事实时作为噪音标记。
- */
-const PURE_ACK_RE =
-  /^(?:嗯+|哦+|噢+|好+|好的|好滴|好呀|好嘞|行|可以|ok|OK|收到|哈+|嘿+|嘻+|呜+|啊+|呀+|草|6+|牛|早|早安|早上好|晚安|午安|拜拜|再见|在吗|在不在|在干嘛|干嘛呢|来了|[?？!！.。~～…、，,\s]+)$/;
-
 interface MutableConversation {
   platform: PlatformName;
   chatId: string;
@@ -963,24 +951,9 @@ export function createManualMessage(
 }
 
 /**
- * 判断单条消息是否为无需单独消耗大模型 Token 提取的占位符、纯分享或极短寒暄。
- */
-export function isNoiseForExtraction(
-  message: Pick<ChatMessage, 'isShare' | 'authored' | 'text'>,
-): boolean {
-  if (message.isShare) return true;
-  const raw = (message.authored ?? message.text).trim();
-  if (!raw) return true;
-  if (PURE_PLACEHOLDER_RE.test(raw)) return true;
-  if (raw.length <= 6 && PURE_ACK_RE.test(raw)) return true;
-  return false;
-}
-
-/**
- * 将按时间正序排列的聊天原话切分为连贯「对话幕」：
- * - 默认相邻发言间隔 > 90 分钟切分新幕，每幕最多 50 条或约 10KB 文本；
- * - 若整幕全部为纯表情/寒暄/瞬时报备噪音，自动跳过整幕以节省模型额度；
- * - 若幕内含有实质信息，则保留同幕中的寒暄或瞬时报备作为完整对话上下文。
+ * 将按时间正序排列的聊天原话按纯物理窗口切分为连贯「对话幕」：
+ * - 不做任何本地语义过滤或寒暄/媒体占位符丢弃，所有非空原话均完整发交 AI 结合上下文判断；
+ * - 默认相邻有效发言间隔 > 90 分钟切分新幕，每幕最多 50 条或约 10KB 文本，防止超出单次请求上限。
  */
 export function buildSceneWindows(
   orderedMessages: ReadonlyArray<ChatMessage>,
@@ -1001,9 +974,7 @@ export function buildSceneWindows(
 
   const flush = () => {
     if (current.length === 0) return;
-    if (current.some((m) => !isNoiseForExtraction(m))) {
-      scenes.push([...current]);
-    }
+    scenes.push([...current]);
     current = [];
     currentBytes = 0;
     lastTimeMs = null;
@@ -1011,7 +982,8 @@ export function buildSceneWindows(
 
   for (const m of orderedMessages) {
     const text = (m.authored ?? m.text).trim();
-    if (PURE_PLACEHOLDER_RE.test(text)) continue;
+    // 仅跳过完全无字符的空消息；媒体占位符与短应答一并保留供 AI 理解完整语境。
+    if (!text) continue;
 
     const parsedMs = m.time ? Date.parse(m.time) : Number.NaN;
     const hasValidTime = !Number.isNaN(parsedMs);

@@ -1,5 +1,4 @@
 import {
-  MemoryAbout,
   MemoryEntry,
   ProfileSectionKey,
   SectionLayout,
@@ -179,15 +178,11 @@ export function isHerExclusiveSection(key: ProfileSectionKey): boolean {
 }
 
 /**
- * 校验单条记忆是否符合人物档案的主体归属边界，防止遗留脏数据污染她的专属板块。
+ * 校验单条记忆是否应展示在活文档中：
+ * 语义主体归属已全权交由 AI 提炼阶段裁决，本地不再执行启发式规则拦截。
  */
 export function isHerValidMemory(memory: MemoryEntry): boolean {
-  if (!isHerExclusiveSection(memory.section)) return true;
-  if (memory.manual) return true;
-  const about: MemoryAbout | undefined = memory.about;
-  if (about === 'me' || about === 'other') return false;
-  if (about === 'her') return true;
-  return memory.speaker !== '我';
+  return memory.status === 'saved';
 }
 
 /**
